@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+VM_RAM="${VM_RAM:-512}"
+VM_CPUS="${VM_CPUS:-2}"
+SSH_PORT="${SSH_PORT:-2222}"
+USB_VENDOR="${USB_VENDOR:-0x045e}"
+USB_PRODUCT="${USB_PRODUCT:-}"
+QEMU_SHARE="$(brew --prefix qemu)/share/qemu"
+LIBUSB_DYLIB="$(brew --prefix libusb)/lib/libusb-1.0.dylib"
+
+# macOS leaves vendor-specific (class 0xff) Xbox USB devices at bConfigurationValue=0,
+# which prevents QEMU's libusb backend from claiming interfaces (-EPIPE on all transfers).
+# Pre-setting configuration 1 on the host creates macOS IOUSBHostInterface nodes first.
+python3 - "${USB_VENDOR}" "${LIBUSB_DYLIB}" <<'PY' || true
+import ctypes, sys
+vid = int(sys.argv[1], 0)
+try:
+    lib = ctypes.CDLL(sys.argv[2])
+except OSError:
+    sys.exit(0)
+ctx = ctypes.c_void_p()
+if lib.libusb_init(ctypes.byref(ctx)) != 0:
+    sys.exit(0)
+devs = ctypes.POINTER(ctypes.c_void_p)()
+cnt = lib.libusb_get_device_list(ctx, ctypes.byref(devs))
+class DevDesc(ctypes.Structure):
+    _fields_ = [
+        ("bLength", ctypes.c_uint8), ("bDescriptorType", ctypes.c_uint8),
+        ("bcdUSB", ctypes.c_uint16), ("bDeviceClass", ctypes.c_uint8),
+        ("bDeviceSubClass", ctypes.c_uint8), ("bDeviceProtocol", ctypes.c_uint8),
+        ("bMaxPacketSize0", ctypes.c_uint8), ("idVendor", ctypes.c_uint16),
+        ("idProduct", ctypes.c_uint16), ("bcdDevice", ctypes.c_uint16),
+        ("iManufacturer", ctypes.c_uint8), ("iProduct", ctypes.c_uint8),
+        ("iSerialNumber", ctypes.c_uint8), ("bNumConfigurations", ctypes.c_uint8),
+    ]
+for i in range(max(0, cnt)):
+    desc = DevDesc()
+    if lib.libusb_get_device_descriptor(devs[i], ctypes.byref(desc)) == 0 and desc.idVendor == vid:
+        h = ctypes.c_void_p()
+        if lib.libusb_open(devs[i], ctypes.byref(h)) == 0:
+            cfg = ctypes.c_int(0)
+            if lib.libusb_get_configuration(h, ctypes.byref(cfg)) == 0 and cfg.value == 0:
+                lib.libusb_set_configuration(h, 1)
+            lib.libusb_close(h)
+if cnt >= 0:
+    lib.libusb_free_device_list(devs, 1)
+lib.libusb_exit(ctx)
+PY
+
+USB_ARGS=(-device qemu-xhci,id=xhci)
+if [[ -n "$USB_PRODUCT" ]]; then
+  USB_ARGS+=(-device "usb-host,bus=xhci.0,vendorid=${USB_VENDOR},productid=${USB_PRODUCT},guest-reset=false")
+else
+  # Claims any plugged/hotplugged Microsoft Xbox USB device (wired 1697 or wireless adapter)
+  USB_ARGS+=(-device "usb-host,bus=xhci.0,vendorid=${USB_VENDOR},guest-reset=false")
+fi
+
+SEED_ARGS=()
+if [[ -f "${DIR}/seed.iso" && ! -f "${DIR}/.cloud-init-done" ]]; then
+  SEED_ARGS=(-drive "if=virtio,format=raw,media=cdrom,readonly=on,file=${DIR}/seed.iso")
+fi
+
+exec qemu-system-aarch64 \
+  -name xbox-relay \
+  -machine virt,accel=hvf,highmem=on \
+  -cpu host \
+  -smp "${VM_CPUS}" \
+  -m "${VM_RAM}" \
+  -nographic \
+  -drive "if=pflash,format=raw,readonly=on,file=${QEMU_SHARE}/edk2-aarch64-code.fd" \
+  -drive "if=pflash,format=raw,file=${DIR}/efi-vars.fd" \
+  -drive "if=virtio,format=qcow2,file=${DIR}/vm-disk.qcow2" \
+  "${SEED_ARGS[@]+"${SEED_ARGS[@]}"}" \
+  -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
+  -device virtio-net-pci,netdev=net0 \
+  "${USB_ARGS[@]}"

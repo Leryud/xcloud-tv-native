@@ -1,0 +1,12 @@
+<resources>
+    <style name="AppTheme" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">#0F1117</item>
+        <item name="android:colorBackground">#0F1117</item>
+        <item name="android:textColor">#F1F5F9</item>
+    </style>
+
+    <style name="StreamTheme" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">#000000</item>
+        <item name="android:windowFullscreen">true</item>
+    </style>
+</resources>

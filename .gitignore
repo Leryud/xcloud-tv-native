@@ -1,0 +1,26 @@
+# Gradle & Android build artifacts
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.keystore
+*.jks
+
+# IDE & OS files
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# VM images, UEFI vars, SSH keys & generated cloud-init artifacts
+mac-usb-relay/*.qcow2
+mac-usb-relay/*.fd
+mac-usb-relay/*.iso
+mac-usb-relay/id_ed25519*
+mac-usb-relay/.cloud-init-done
+mac-usb-relay/seed/user-data
+mac-usb-relay/seed/meta-data

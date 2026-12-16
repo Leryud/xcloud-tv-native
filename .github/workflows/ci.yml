@@ -1,0 +1,35 @@
+name: Android CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest
+
+      - name: Build universal debug APK (armeabi-v7a + arm64-v8a)
+        run: ./gradlew assembleDebug
+
+      - name: Build minimal 32-bit stick APK (armeabi-v7a)
+        run: ./gradlew assembleDebug -Pabi=armeabi-v7a
+
+      - name: Upload ARMv7 debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcloud-tv-native-armv7-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
