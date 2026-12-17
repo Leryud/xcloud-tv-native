@@ -17,6 +17,7 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import com.xcloudtv.api.XCloudApiClient
@@ -28,14 +29,17 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.webrtc.SurfaceViewRenderer
 import java.util.Locale
 
 /**
  * Full-screen zero-WebView native xCloud stream activity.
- * Renders directly onto a hardware SurfaceViewRenderer with a live minimal DT/FPS/PING HUD.
- * Hold View + Menu (Select + Start) or press TV remote Back to toggle the overlay menu.
+ * Renders directly onto a hardware SurfaceViewRenderer with a toggleable minimal HUD,
+ * polished dark-glass overlay menu, and graceful session teardown (both on in-game quit
+ * and via View + Menu -> Quit & End Cloud Session).
  */
 class StreamActivity : AppCompatActivity() {
     companion object {
@@ -54,8 +58,13 @@ class StreamActivity : AppCompatActivity() {
 
     private lateinit var surfaceView: SurfaceViewRenderer
     private lateinit var hudView: TextView
-    private lateinit var statusView: TextView
+    private lateinit var statusCard: LinearLayout
+    private lateinit var statusSpinner: ProgressBar
+    private lateinit var statusText: TextView
+    private lateinit var statusSubtext: TextView
     private lateinit var menuOverlay: LinearLayout
+    private lateinit var menuStatsView: TextView
+    private lateinit var hudToggleBtn: Button
     private lateinit var inputHandler: GamepadInputHandler
 
     private var webrtcClient: XCloudWebRtcClient? = null
@@ -63,6 +72,7 @@ class StreamActivity : AppCompatActivity() {
     private var gsToken = ""
     private var sessionPath: String? = null
     private var hudVisible = true
+    private var exiting = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -78,7 +88,7 @@ class StreamActivity : AppCompatActivity() {
         val bitrateKbps = intent.getIntExtra(EXTRA_BITRATE_KBPS, 12000)
 
         inputHandler = GamepadInputHandler(stickDeadzone = 0.06f) {
-            runOnUiThread { toggleMenuOverlay() }
+            runOnUiThread { if (!exiting) toggleMenuOverlay() }
         }
 
         buildUi(titleName)
@@ -92,13 +102,27 @@ class StreamActivity : AppCompatActivity() {
             width = width,
             height = height,
             maxBitrateKbps = bitrateKbps,
-            isHudEnabled = { hudVisible },
+            isHudEnabled = { hudVisible || menuOverlay.visibility == View.VISIBLE },
             onStatus = { msg -> runOnUiThread { updateStatus(msg) } },
             onStats = { stats -> runOnUiThread { renderHud(stats) } },
-            onDisconnected = { reason ->
+            onSessionEnded = { reason, graceful ->
                 runOnUiThread {
-                    updateStatus(reason)
-                    menuOverlay.visibility = View.VISIBLE
+                    if (exiting) return@runOnUiThread
+                    if (graceful) {
+                        // In-game quit (or cloud session closed cleanly): smoothly return to library
+                        exiting = true
+                        menuOverlay.visibility = View.GONE
+                        updateStatus(reason, "Returning to library...", showSpinner = true)
+                        scope.launch {
+                            webrtcClient?.close()
+                            delay(850L)
+                            finish()
+                        }
+                    } else {
+                        updateStatus(reason, "Press Back or choose Exit below", showSpinner = false)
+                        menuOverlay.visibility = View.VISIBLE
+                        menuOverlay.getChildAt(2)?.requestFocus()
+                    }
                 }
             },
         )
@@ -108,7 +132,11 @@ class StreamActivity : AppCompatActivity() {
         val authRepo = AuthRepository(this)
         scope.launch {
             try {
-                updateStatus("Launching $titleName (${width}x${height} @ ${bitrateKbps / 1000}M)...")
+                updateStatus(
+                    "Launching $titleName",
+                    "${width}x${height} @ ${bitrateKbps / 1000} Mbps  •  Press Back to cancel",
+                    showSpinner = true,
+                )
                 val session = api.startCloudSession(host, gsToken, titleId, width, height)
                 sessionPath = session.sessionPath
                 api.waitForProvisioned(
@@ -117,18 +145,21 @@ class StreamActivity : AppCompatActivity() {
                     sessionPath = session.sessionPath,
                     fetchMsalTransferToken = { authRepo.getMsalTransferToken() },
                 ) { s ->
-                    runOnUiThread { updateStatus(s) }
+                    runOnUiThread { updateStatus(s, "Press Back or View+Menu to cancel", showSpinner = true) }
                 }
                 client.connect(host, gsToken, session.sessionPath)
             } catch (e: Exception) {
+                if (exiting) return@launch
                 Log.e(TAG, "Stream startup failed", e)
-                updateStatus("Failed: ${e.message}")
+                updateStatus("Failed to start stream", e.message.orEmpty(), showSpinner = false)
                 menuOverlay.visibility = View.VISIBLE
             }
         }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (exiting) return true
+
         if (menuOverlay.visibility == View.VISIBLE) {
             if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_BACK) {
                 toggleMenuOverlay()
@@ -137,11 +168,11 @@ class StreamActivity : AppCompatActivity() {
             return super.dispatchKeyEvent(event)
         }
 
-        // Let physical gamepad keys go straight to xCloud (including B button, which Android maps to BACK if unhandled)
+        // Physical gamepad keys go straight to xCloud (including B button, which Android maps to BACK if unhandled)
         if (inputHandler.isGamepadSource(event.source) && inputHandler.onKeyEvent(event)) {
             return true
         }
-        // TV remote Back opens our native menu overlay
+        // TV remote Back opens our native menu overlay (or exits cleanly if still connecting)
         if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_BACK) {
             toggleMenuOverlay()
             return true
@@ -150,7 +181,7 @@ class StreamActivity : AppCompatActivity() {
     }
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
-        if (menuOverlay.visibility != View.VISIBLE && inputHandler.onGenericMotionEvent(event)) {
+        if (!exiting && menuOverlay.visibility != View.VISIBLE && inputHandler.onGenericMotionEvent(event)) {
             return true
         }
         return super.dispatchGenericMotionEvent(event)
@@ -159,6 +190,7 @@ class StreamActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         val path = sessionPath
+        sessionPath = null
         webrtcClient?.close()
         if (path != null) {
             CoroutineScope(Dispatchers.IO).launch {
@@ -166,6 +198,24 @@ class StreamActivity : AppCompatActivity() {
             }
         }
         scope.cancel()
+    }
+
+    private fun quitStreamGracefully() {
+        if (exiting) return
+        exiting = true
+        menuOverlay.visibility = View.GONE
+        updateStatus("Ending cloud session...", "Cleaning up stream & freeing cloud blade", showSpinner = true)
+        val path = sessionPath
+        sessionPath = null
+        scope.launch {
+            webrtcClient?.close()
+            if (path != null) {
+                withTimeoutOrNull(1500L) {
+                    api.stopSession(host, gsToken, path)
+                }
+            }
+            finish()
+        }
     }
 
     private fun buildUi(titleName: String) {
@@ -200,13 +250,17 @@ class StreamActivity : AppCompatActivity() {
         }
         root.addView(surfaceView)
 
-        // Minimal top-right telemetry HUD
+        // Minimal rounded top-right telemetry pill
         hudView = TextView(this).apply {
             text = "NATIVE • Connecting..."
-            textSize = 12f
+            textSize = 11.5f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#E2E8F0"))
-            setBackgroundColor(Color.parseColor("#99000000"))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(8).toFloat()
+                setColor(Color.parseColor("#AA0B0F19"))
+                setStroke(dp(1), Color.parseColor("#334155"))
+            }
             setPadding(dp(10), dp(4), dp(10), dp(4))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -219,55 +273,104 @@ class StreamActivity : AppCompatActivity() {
         }
         root.addView(hudView)
 
-        // Center connection status banner
-        statusView = TextView(this).apply {
-            text = "Starting $titleName..."
-            textSize = 18f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#CC0F172A"))
-            setPadding(dp(24), dp(14), dp(24), dp(14))
+        // Center dark-glass status / loading card
+        statusCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(Color.parseColor("#E6101624"))
+                setStroke(dp(1), Color.parseColor("#334155"))
+            }
+            setPadding(dp(32), dp(22), dp(32), dp(22))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER,
             )
         }
-        root.addView(statusView)
+        statusSpinner = ProgressBar(this).apply {
+            isIndeterminate = true
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
+                bottomMargin = dp(12)
+            }
+        }
+        statusText = TextView(this).apply {
+            text = "Starting $titleName..."
+            textSize = 18f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#F8FAFC"))
+            gravity = Gravity.CENTER
+        }
+        statusSubtext = TextView(this).apply {
+            text = "Press Back or View+Menu to cancel"
+            textSize = 13f
+            setTextColor(Color.parseColor("#94A3B8"))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, 0)
+        }
+        statusCard.addView(statusSpinner)
+        statusCard.addView(statusText)
+        statusCard.addView(statusSubtext)
+        root.addView(statusCard)
 
-        // Overlay menu (View + Menu chord or TV Back)
+        // Polished dark-glass overlay menu (View + Menu chord or TV Back)
         menuOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#DD0F172A"))
-            setPadding(dp(28), dp(22), dp(28), dp(22))
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(18).toFloat()
+                setColor(Color.parseColor("#EE0F1522"))
+                setStroke(dp(1), Color.parseColor("#334155"))
+            }
+            elevation = dp(14).toFloat()
+            setPadding(dp(28), dp(22), dp(28), dp(20))
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
-                dp(360),
+                dp(400),
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER,
             )
         }
 
         val menuTitle = TextView(this).apply {
-            text = "$titleName\n(View + Menu to toggle)"
-            textSize = 16f
+            text = titleName
+            textSize = 18f
+            setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#34D399"))
-            setPadding(0, 0, 0, dp(14))
         }
         menuOverlay.addView(menuTitle)
 
-        menuOverlay.addView(makeMenuButton("Resume") { toggleMenuOverlay() })
-        menuOverlay.addView(makeMenuButton("Toggle Stats HUD") {
+        menuStatsView = TextView(this).apply {
+            text = "View + Menu to toggle overlay"
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, dp(4), 0, dp(16))
+        }
+        menuOverlay.addView(menuStatsView)
+
+        menuOverlay.addView(makeMenuButton("Resume Game") { toggleMenuOverlay() })
+        menuOverlay.addView(makeMenuButton("Open Xbox Guide  (Save / Quit in Game)") {
+            toggleMenuOverlay()
+            webrtcClient?.sendXboxGuideTap()
+        })
+        hudToggleBtn = makeMenuButton("Hide Stats HUD") {
             hudVisible = !hudVisible
             hudView.visibility = if (hudVisible) View.VISIBLE else View.GONE
+            hudToggleBtn.text = if (hudVisible) "Hide Stats HUD" else "Show Stats HUD"
             toggleMenuOverlay()
-        })
+        }
+        menuOverlay.addView(hudToggleBtn)
         menuOverlay.addView(makeMenuButton("Request Keyframe") {
             webrtcClient?.requestKeyframe()
             toggleMenuOverlay()
         })
-        menuOverlay.addView(makeMenuButton("Exit Stream") { finish() })
+        menuOverlay.addView(makeMenuButton("Quit & End Cloud Session", destructive = true) {
+            quitStreamGracefully()
+        })
 
         root.addView(menuOverlay)
         setContentView(root)
@@ -277,24 +380,26 @@ class StreamActivity : AppCompatActivity() {
         val show = menuOverlay.visibility != View.VISIBLE
         menuOverlay.visibility = if (show) View.VISIBLE else View.GONE
         if (show) {
-            menuOverlay.getChildAt(1)?.requestFocus()
+            menuOverlay.getChildAt(2)?.requestFocus()
         }
     }
 
-    private fun updateStatus(msg: String) {
+    private fun updateStatus(msg: String, sub: String = "", showSpinner: Boolean = true) {
         if (msg.isBlank()) {
-            statusView.visibility = View.GONE
+            statusCard.visibility = View.GONE
         } else {
-            statusView.text = msg
-            statusView.visibility = View.VISIBLE
+            statusText.text = msg
+            statusSubtext.text = sub
+            statusSubtext.visibility = if (sub.isBlank()) View.GONE else View.VISIBLE
+            statusSpinner.visibility = if (showSpinner) View.VISIBLE else View.GONE
+            statusCard.visibility = View.VISIBLE
         }
     }
 
     private fun renderHud(s: StreamStats) {
-        if (!hudVisible) return
         val llTag = if (s.lowLatencyActive) "LL:ON" else "LL:OFF"
         val decShort = s.decoderName.ifBlank { "hw" }.take(22)
-        hudView.text = String.format(
+        val line = String.format(
             Locale.US,
             "%s (%s) | %dx%d | DT %.1fms | JB %.1fms | FPS %.0f | PING %.0fms | %.1fM | FL %.1f%%",
             decShort,
@@ -308,29 +413,44 @@ class StreamActivity : AppCompatActivity() {
             s.bitrateMbps,
             s.rollingDropPct,
         )
+        if (hudVisible) hudView.text = line
+        menuStatsView.text = String.format(
+            Locale.US,
+            "DT %.1fms • JB %.1fms • %.0f FPS • PING %.0fms",
+            s.decodeTimeMs,
+            s.jitterBufMs,
+            s.fps,
+            s.pingMs,
+        )
     }
 
-    private fun makeMenuButton(label: String, onClick: () -> Unit): Button {
+    private fun makeMenuButton(label: String, destructive: Boolean = false, onClick: () -> Unit): Button {
+        val normalBg = if (destructive) "#24161B" else "#1A2233"
+        val focusBg = if (destructive) "#7F1D1D" else "#14532D"
+        val focusStroke = if (destructive) "#F87171" else "#34D399"
+        val normalStroke = if (destructive) "#4C1D24" else "#334155"
+
+        fun bg(focused: Boolean) = GradientDrawable().apply {
+            cornerRadius = dp(10).toFloat()
+            setColor(Color.parseColor(if (focused) focusBg else normalBg))
+            setStroke(dp(if (focused) 2 else 1), Color.parseColor(if (focused) focusStroke else normalStroke))
+        }
+
         return Button(this).apply {
             text = label
             isAllCaps = false
-            textSize = 15f
-            setTextColor(Color.WHITE)
-            background = GradientDrawable().apply {
-                cornerRadius = dp(8).toFloat()
-                setColor(Color.parseColor("#1E293B"))
-                setStroke(dp(1), Color.parseColor("#475569"))
-            }
+            textSize = 14.5f
+            setTextColor(Color.parseColor(if (destructive) "#FCA5A5" else "#F8FAFC"))
+            background = bg(false)
+            setPadding(dp(16), dp(11), dp(16), dp(11))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(10) }
+            ).apply { bottomMargin = dp(9) }
             setOnFocusChangeListener { v, hasFocus ->
-                v.background = GradientDrawable().apply {
-                    cornerRadius = dp(8).toFloat()
-                    setColor(Color.parseColor(if (hasFocus) "#14532D" else "#1E293B"))
-                    setStroke(dp(if (hasFocus) 3 else 1), Color.parseColor(if (hasFocus) "#34D399" else "#475569"))
-                }
+                v.background = bg(hasFocus)
+                v.scaleX = if (hasFocus) 1.02f else 1.0f
+                v.scaleY = if (hasFocus) 1.02f else 1.0f
             }
             setOnClickListener { onClick() }
         }

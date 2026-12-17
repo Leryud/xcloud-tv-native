@@ -61,7 +61,7 @@ class XCloudWebRtcClient(
     private val isHudEnabled: () -> Boolean,
     private val onStatus: (String) -> Unit,
     private val onStats: (StreamStats) -> Unit,
-    private val onDisconnected: (String) -> Unit,
+    private val onSessionEnded: (String, Boolean) -> Unit,
 ) {
     companion object {
         private const val TAG = "XCloudWebRTC"
@@ -98,6 +98,7 @@ class XCloudWebRtcClient(
     private var sessionPath: String = ""
     private val iceSent = AtomicBoolean(false)
     private val sdpReady = AtomicBoolean(false)
+    private val wasConnected = AtomicBoolean(false)
     private val pendingLocalCandidates = java.util.concurrent.CopyOnWriteArrayList<IceCandidate>()
     private val closed = AtomicBoolean(false)
 
@@ -214,6 +215,10 @@ class XCloudWebRtcClient(
         channels?.requestKeyframe()
     }
 
+    fun sendXboxGuideTap() {
+        channels?.sendXboxGuideTap()
+    }
+
     fun close() {
         if (!closed.compareAndSet(false, true)) return
         runCatching { channels?.close() }
@@ -240,10 +245,22 @@ class XCloudWebRtcClient(
         override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
             Log.i(TAG, "PeerConnection state: $newState")
             when (newState) {
-                PeerConnection.PeerConnectionState.CONNECTED -> onStatus("")
-                PeerConnection.PeerConnectionState.FAILED,
+                PeerConnection.PeerConnectionState.CONNECTED -> {
+                    wasConnected.set(true)
+                    onStatus("")
+                }
+                PeerConnection.PeerConnectionState.CLOSED,
                 PeerConnection.PeerConnectionState.DISCONNECTED,
-                -> if (!closed.get()) onDisconnected("Stream disconnected ($newState)")
+                -> if (!closed.get()) {
+                    val graceful = wasConnected.get()
+                    onSessionEnded(
+                        if (graceful) "Game session ended" else "Stream disconnected ($newState)",
+                        graceful,
+                    )
+                }
+                PeerConnection.PeerConnectionState.FAILED -> if (!closed.get()) {
+                    onSessionEnded("Connection lost ($newState)", false)
+                }
                 else -> Unit
             }
         }
@@ -292,7 +309,7 @@ class XCloudWebRtcClient(
                 addRemoteCandidates(remotes)
             }.onFailure { err ->
                 Log.e(TAG, "ICE exchange failed", err)
-                onDisconnected("ICE exchange failed: ${err.message}")
+                onSessionEnded("ICE exchange failed: ${err.message}", false)
             }
         }
     }

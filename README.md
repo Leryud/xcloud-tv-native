@@ -92,7 +92,10 @@ This entire project — from live hardware diagnosis on the Skyworth HP4609 stic
 ## Disclaimer & Acknowledgments
 
 > [!WARNING]
-> This is an **unofficial, independent open-source project** and is not affiliated with, endorsed by, or supported by Microsoft or Xbox. All authentication tokens remain strictly local on your device.
+> **Unofficial Client & Terms of Use**: This is an **unofficial, independent open-source project** and is not affiliated with, endorsed by, or supported by Microsoft or Xbox. Like other community clients (Greenlight, Better xCloud, XStreaming), third-party clients are unsupported under the Microsoft Services Agreement — use at your own risk. By design, this client:
+> - Uses Microsoft's official OAuth Device Code flow (`login.microsoftonline.com`) with all tokens stored strictly locally on your device.
+> - Enforces Microsoft's per-account `hasEntitlement` checks (no subscription, region, or DRM bypasses).
+> - Sends pure 1:1 manual controller input with no gameplay modification or automation.
 
 Standing on the shoulders of great open-source reverse-engineering and tooling work:
 - [unknownskl/greenlight](https://github.com/unknownskl/greenlight), [unknownskl/xal-node](https://github.com/unknownskl/xal-node), and [unknownskl/xbox-xcloud-player](https://github.com/unknownskl/xbox-xcloud-player) for documenting Xbox Live / GSSV v5 signaling and the binary WebRTC input protocol

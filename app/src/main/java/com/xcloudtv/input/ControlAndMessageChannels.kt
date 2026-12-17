@@ -117,6 +117,21 @@ class ControlAndMessageChannels(
         sendText(controlChannel, payload.toString())
     }
 
+    /**
+     * Sends a brief Xbox Guide (Nexus) button tap so users can open the native Xbox Guide
+     * to save or quit cleanly inside the game even on remotes/pads without a Nexus button.
+     */
+    fun sendXboxGuideTap() {
+        if (!inputStarted) return
+        scheduler.execute {
+            val base = inputHandler.snapshot()
+            transmitFrame(base.copy(nexus = true))
+        }
+        scheduler.schedule({
+            transmitFrame(inputHandler.snapshot().copy(nexus = false))
+        }, 120L, TimeUnit.MILLISECONDS)
+    }
+
     fun close() {
         inputHandler.setStateChangeListener(null)
         keepaliveFuture?.cancel(true)

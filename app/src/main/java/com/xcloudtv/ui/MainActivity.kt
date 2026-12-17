@@ -94,24 +94,33 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(36), dp(20), dp(36), dp(16))
         }
 
-        // Top control bar
+        // Top dark-glass header bar
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(12))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.parseColor("#141923"))
+                setStroke(dp(1), Color.parseColor("#1F2937"))
+            }
+            setPadding(dp(18), dp(10), dp(14), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(12) }
         }
 
         val appTitle = TextView(this).apply {
-            text = "xCloud Native TV"
-            textSize = 24f
+            text = "●  xCloud Native"
+            textSize = 20f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#10B981"))
         }
         topBar.addView(appTitle)
 
         headerStatus = TextView(this).apply {
-            text = "  •  Initializing..."
-            textSize = 14f
+            text = "   Initializing..."
+            textSize = 13.5f
             setTextColor(Color.parseColor("#94A3B8"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
@@ -141,22 +150,22 @@ class MainActivity : AppCompatActivity() {
         searchBarRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(12))
+            setPadding(0, 0, 0, dp(10))
             visibility = View.GONE
         }
 
         searchInput = EditText(this).apply {
-            hint = "Search games..."
+            hint = "Search playable games..."
             setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.parseColor("#F8FAFC"))
             textSize = 14f
             isSingleLine = true
             imeOptions = EditorInfo.IME_ACTION_SEARCH
-            background = makeCardBg(focused = false, accent = "#181C26")
-            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = makeCardBg(focused = false, accent = "#141923")
+            setPadding(dp(16), dp(9), dp(16), dp(9))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setOnFocusChangeListener { v, hasFocus ->
-                v.background = makeCardBg(focused = hasFocus, accent = "#181C26")
+                v.background = makeCardBg(focused = hasFocus, accent = "#141923")
             }
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -187,7 +196,7 @@ class MainActivity : AppCompatActivity() {
 
         rootLayout.addView(searchBarRow)
 
-        // Device Code Auth Panel
+        // Device Code Auth Panel (polished centered card)
         authPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -198,9 +207,19 @@ class MainActivity : AppCompatActivity() {
             )
             visibility = View.GONE
         }
+        val authCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(18).toFloat()
+                setColor(Color.parseColor("#141923"))
+                setStroke(dp(1), Color.parseColor("#10B981"))
+            }
+            setPadding(dp(44), dp(30), dp(44), dp(30))
+        }
         authHintText = TextView(this).apply {
-            text = "Open microsoft.com/devicelogin on your Mac or phone and enter:"
-            textSize = 19f
+            text = "1. Open microsoft.com/devicelogin on your phone or Mac\n2. Enter this code:"
+            textSize = 18f
             setTextColor(Color.parseColor("#CBD5E1"))
             gravity = Gravity.CENTER
         }
@@ -209,11 +228,12 @@ class MainActivity : AppCompatActivity() {
             textSize = 52f
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.parseColor("#34D399"))
-            setPadding(0, dp(20), 0, dp(20))
+            setPadding(0, dp(18), 0, dp(8))
             gravity = Gravity.CENTER
         }
-        authPanel.addView(authHintText)
-        authPanel.addView(authCodeText)
+        authCard.addView(authHintText)
+        authCard.addView(authCodeText)
+        authPanel.addView(authCard)
         rootLayout.addView(authPanel)
 
         // Game Grid
@@ -365,15 +385,17 @@ class MainActivity : AppCompatActivity() {
             text = label
             textSize = 13f
             isAllCaps = false
-            setTextColor(Color.WHITE)
+            setTextColor(Color.parseColor("#F1F5F9"))
             background = makeCardBg(focused = false, accent = "#1E293B")
             setPadding(dp(14), dp(8), dp(14), dp(8))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { leftMargin = dp(10) }
+            ).apply { leftMargin = dp(8) }
             setOnFocusChangeListener { v, hasFocus ->
                 v.background = makeCardBg(focused = hasFocus, accent = "#1E293B")
+                v.scaleX = if (hasFocus) 1.04f else 1.0f
+                v.scaleY = if (hasFocus) 1.04f else 1.0f
             }
             setOnClickListener { onClick() }
         }
