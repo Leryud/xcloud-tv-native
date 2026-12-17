@@ -2,6 +2,8 @@
 
 This document captures the **goals, root-cause diagnostics, and architectural decisions** behind `xcloud-tv-native` and its `mac-usb-relay` companion — because *why* each layer is shaped this way is often more useful than the code alone.
 
+> **Development note:** This project was developed with the help of AI (**Antigravity — Gemini 4 Neon**) in an iterative, test-on-real-hardware workflow — proving how AI can make low-level systems engineering (Android `MediaCodec`, WebRTC binary protocols, QEMU USB passthrough) accessible to solve real everyday hardware limits.
+
 ---
 
 ## 1. The Core Idea: Make Cheap Hardware Punch Above Its Weight

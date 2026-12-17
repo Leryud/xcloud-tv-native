@@ -83,6 +83,10 @@ Optional companion helpers in `mac-usb-relay/`:
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design rationale, xCloud protocol breakdown, Amlogic Codec2 low-latency findings, and the macOS `libusb` `bConfigurationValue=0` / `guest-reset=false` root-cause analysis.
 
+## Built With AI
+
+This entire project — from live hardware diagnosis on the Skyworth HP4609 stick and macOS USB passthrough debugging to the native Kotlin WebRTC client, binary input serializer, unit tests, and architecture notes — was developed with the help of AI (**Antigravity — Gemini 4 Neon**), guided by human goals, real hardware testing, and iterative feedback.
+
 ## Disclaimer & Acknowledgments
 
 > [!WARNING]
