@@ -11,10 +11,12 @@ Measured on a **Skyworth HP4609** (Android TV 14, 2 GB RAM, 32-bit `armeabi-v7a`
 
 | Metric | Chromium WebView Wrapper | `xcloud-tv-native` |
 | --- | --- | --- |
+| **Decode Time (`DT`)** | `143.8 ms` (1080p) / `94.9 ms` (720p 5M) | **`~13 ms`** (10× faster, `LL:ON`) |
 | **App + Renderer RAM** | ~557 MB (`291M` + `266M`) | ~55 MB private (~171 MB RSS incl. shared libs) |
 | **Stick CPU Headroom** | 5–9% idle (pegged) | ~65% idle |
 | **Video Decoder Path** | WebView `<video>` (no `low-latency` flag) | Direct `HardwareVideoDecoderFactory` + `KEY_LOW_LATENCY=1` + `vendor.amlogic.lowlatency.mode=1` |
 | **TV Sign-In** | Android TV WebView OAuth / OTP focus traps | Native Microsoft **Device Code OAuth** (approve on phone/Mac browser) |
+| **Gamepad Rumble** | Browser Gamepad API only | Native Android 12+ `VibratorManager` + ADB-reverse `FF_RUMBLE` bridge for `mac-usb-relay` |
 | **APK Size (`armeabi-v7a`)** | — | ~16 MB |
 
 ## Features

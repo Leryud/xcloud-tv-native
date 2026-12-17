@@ -33,6 +33,7 @@ class ControlAndMessageChannels(
     private var inputChannel: DataChannel? = null
 
     private val sequence = AtomicInteger(0)
+    private val rumbleController = GamepadRumbleController()
     private val scheduler = Executors.newSingleThreadScheduledExecutor()
     private var inputLoopFuture: ScheduledFuture<*>? = null
     private var keyframeFuture: ScheduledFuture<*>? = null
@@ -84,7 +85,15 @@ class ControlAndMessageChannels(
                 }
             }
 
-            override fun onMessage(buffer: DataChannel.Buffer) = Unit
+            override fun onMessage(buffer: DataChannel.Buffer) {
+                if (!buffer.binary) return
+                val bytes = ByteArray(buffer.data.remaining())
+                buffer.data.get(bytes)
+                val vib = InputPacketSerializer.parseVibrationPacket(bytes)
+                if (vib != null) {
+                    rumbleController.handleVibration(vib)
+                }
+            }
         })
     }
 
@@ -99,6 +108,7 @@ class ControlAndMessageChannels(
     fun close() {
         inputLoopFuture?.cancel(true)
         keyframeFuture?.cancel(true)
+        rumbleController.close()
         scheduler.shutdownNow()
     }
 

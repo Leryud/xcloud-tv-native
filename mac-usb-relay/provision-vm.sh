@@ -35,7 +35,8 @@ echo "Building latest scrcpy from source..."
 "${DIR}/ssh-vm.sh" "if [[ ! -d ~/scrcpy ]]; then git clone --depth=1 https://github.com/Genymobile/scrcpy ~/scrcpy; fi
 cd ~/scrcpy && rm -rf build-auto && ./install_release.sh && scrcpy --version"
 
-echo "Installing scrcpy-gamepad.service targeting ${TV_ADDR}..."
+echo "Installing scrcpy-gamepad.service and rumble-bridge targeting ${TV_ADDR}..."
+cat "${DIR}/rumble-bridge.py" | "${DIR}/ssh-vm.sh" "sudo tee /usr/local/bin/rumble-bridge.py >/dev/null && sudo chmod +x /usr/local/bin/rumble-bridge.py"
 "${DIR}/ssh-vm.sh" "cat <<EOF | sudo tee /etc/default/scrcpy-gamepad >/dev/null
 TV_ADDR=${TV_ADDR}
 EOF
@@ -56,9 +57,26 @@ Environment=SDL_VIDEODRIVER=dummy
 Environment=SDL_AUDIODRIVER=dummy
 EnvironmentFile=-/etc/default/scrcpy-gamepad
 ExecStartPre=-/usr/bin/adb connect \${TV_ADDR}
+ExecStartPre=-/usr/bin/adb -s \${TV_ADDR} reverse tcp:27190 tcp:27190
 ExecStart=/usr/local/bin/scrcpy --no-video --no-audio --gamepad=uhid -s \${TV_ADDR}
 Restart=always
 RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat <<'EOF' | sudo tee /etc/systemd/system/scrcpy-rumble.service >/dev/null
+[Unit]
+Description=Xbox Controller evdev FF_RUMBLE Bridge for xcloud-tv-native
+After=network-online.target
+
+[Service]
+Type=simple
+User=relay
+Group=input
+ExecStart=/usr/bin/python3 /usr/local/bin/rumble-bridge.py
+Restart=always
+RestartSec=3
 
 [Install]
 WantedBy=multi-user.target

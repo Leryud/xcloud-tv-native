@@ -63,4 +63,31 @@ class InputPacketSerializerTest {
         assertEquals(1, buf.getInt(30)) // PhysicalPhysicality (LE)
         assertEquals(1, ByteBuffer.wrap(bytes, 34, 4).order(ByteOrder.BIG_ENDIAN).int) // VirtualPhysicality (BE)
     }
+
+    @Test
+    fun vibrationPacketParsesFourMotorsAndDuration() {
+        val raw = ByteBuffer.allocate(13).order(ByteOrder.LITTLE_ENDIAN)
+            .put(InputPacketSerializer.REPORT_VIBRATION.toByte()) // 0: reportType
+            .put(0.toByte())                                      // 1: reserved
+            .put(0.toByte())                                      // 2: rumbleType
+            .put(0.toByte())                                      // 3: gamepadIndex
+            .put(80.toByte())                                     // 4: leftMotor%
+            .put(45.toByte())                                     // 5: rightMotor%
+            .put(20.toByte())                                     // 6: leftTrigger%
+            .put(10.toByte())                                     // 7: rightTrigger%
+            .putShort(250.toShort())                              // 8..9: durationMs
+            .putShort(0.toShort())                                // 10..11: delayMs
+            .put(1.toByte())                                      // 12: repeat
+            .array()
+
+        val vib = InputPacketSerializer.parseVibrationPacket(raw)!!
+        assertEquals(0, vib.gamepadIndex)
+        assertEquals(80, vib.leftMotorPercent)
+        assertEquals(45, vib.rightMotorPercent)
+        assertEquals(20, vib.leftTriggerMotorPercent)
+        assertEquals(10, vib.rightTriggerMotorPercent)
+        assertEquals(250, vib.durationMs)
+        assertEquals(0, vib.delayMs)
+        assertEquals(1, vib.repeat)
+    }
 }

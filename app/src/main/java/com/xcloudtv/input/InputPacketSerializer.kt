@@ -33,11 +33,24 @@ data class GamepadFrame(
     val rightTrigger: Float = 0f, // 0.0 .. 1.0
 )
 
+data class VibrationFrame(
+    val gamepadIndex: Int,
+    val leftMotorPercent: Int,         // 0..100 (strong / low-freq motor)
+    val rightMotorPercent: Int,        // 0..100 (weak / high-freq motor)
+    val leftTriggerMotorPercent: Int,  // 0..100
+    val rightTriggerMotorPercent: Int, // 0..100
+    val durationMs: Int,
+    val delayMs: Int,
+    val repeat: Int,
+)
+
 object InputPacketSerializer {
     const val REPORT_NONE = 0
     const val REPORT_METADATA = 1
     const val REPORT_GAMEPAD = 2
     const val REPORT_CLIENT_METADATA = 8
+    const val REPORT_SERVER_METADATA = 16
+    const val REPORT_VIBRATION = 128
 
     const val BTN_NEXUS = 2
     const val BTN_MENU = 4
@@ -132,5 +145,25 @@ object InputPacketSerializer {
     fun normalizeTrigger(value: Float): Short {
         val clamped = value.coerceIn(0f, 1f)
         return (clamped * 65535f).roundToInt().coerceIn(0, 65535).toShort()
+    }
+
+    /**
+     * Parses a server-to-client Vibration report (reportType == 128, >= 13 bytes) from the `input` DataChannel.
+     */
+    fun parseVibrationPacket(bytes: ByteArray): VibrationFrame? {
+        if (bytes.size < 13) return null
+        val reportType = bytes[0].toInt() and 0xFF
+        if (reportType != REPORT_VIBRATION) return null
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        return VibrationFrame(
+            gamepadIndex = buf.get(3).toInt() and 0xFF,
+            leftMotorPercent = (buf.get(4).toInt() and 0xFF).coerceIn(0, 100),
+            rightMotorPercent = (buf.get(5).toInt() and 0xFF).coerceIn(0, 100),
+            leftTriggerMotorPercent = (buf.get(6).toInt() and 0xFF).coerceIn(0, 100),
+            rightTriggerMotorPercent = (buf.get(7).toInt() and 0xFF).coerceIn(0, 100),
+            durationMs = buf.getShort(8).toInt() and 0xFFFF,
+            delayMs = buf.getShort(10).toInt() and 0xFFFF,
+            repeat = buf.get(12).toInt() and 0xFF,
+        )
     }
 }
