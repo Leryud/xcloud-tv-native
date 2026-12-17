@@ -11,6 +11,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -24,6 +25,8 @@ import com.xcloudtv.api.XCloudApiClient
 import com.xcloudtv.auth.AuthRepository
 import com.xcloudtv.input.GamepadInputHandler
 import com.xcloudtv.telemetry.TelemetryServer
+import com.xcloudtv.webrtc.DirectSurfaceH264Decoder
+import com.xcloudtv.webrtc.DirectSurfaceProvider
 import com.xcloudtv.webrtc.StreamStats
 import com.xcloudtv.webrtc.XCloudWebRtcClient
 import kotlinx.coroutines.CoroutineScope
@@ -57,7 +60,9 @@ class StreamActivity : AppCompatActivity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val api = XCloudApiClient()
 
-    private lateinit var surfaceView: SurfaceViewRenderer
+    private var surfaceViewRenderer: SurfaceViewRenderer? = null
+    private var directSurfaceView: SurfaceView? = null
+    private var directSurfaceProvider: DirectSurfaceProvider? = null
     private lateinit var hudView: TextView
     private lateinit var statusCard: LinearLayout
     private lateinit var statusSpinner: ProgressBar
@@ -114,7 +119,8 @@ class StreamActivity : AppCompatActivity() {
             context = this,
             api = api,
             scope = scope,
-            renderer = surfaceView,
+            renderer = surfaceViewRenderer,
+            directSurfaceProvider = directSurfaceProvider,
             inputHandler = inputHandler,
             width = width,
             height = height,
@@ -242,32 +248,56 @@ class StreamActivity : AppCompatActivity() {
             setBackgroundColor(Color.BLACK)
         }
 
-        surfaceView = SurfaceViewRenderer(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                Gravity.CENTER,
-            )
-            holder.addCallback(object : SurfaceHolder.Callback {
-                override fun surfaceCreated(holder: SurfaceHolder) {
-                    runCatching {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            holder.surface.setFrameRate(
-                                60f,
-                                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
-                            )
-                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            holder.surface.setFrameRate(60f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
-                        }
+        val useDirectSurface = DirectSurfaceH264Decoder.findHardwareAvcDecoderName() != null
+        val frameRateCallback = object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        holder.surface.setFrameRate(
+                            60f,
+                            Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                            Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                        )
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        holder.surface.setFrameRate(60f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
                     }
                 }
+            }
 
-                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
-                override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
-            })
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+            override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
         }
-        root.addView(surfaceView)
+
+        if (useDirectSurface) {
+            val provider = DirectSurfaceProvider { videoW, videoH ->
+                runOnUiThread { fitDirectSurfaceAspectRatio(root, videoW, videoH) }
+            }
+            directSurfaceProvider = provider
+            val sv = SurfaceView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    Gravity.CENTER,
+                )
+                holder.addCallback(frameRateCallback)
+                holder.addCallback(provider)
+            }
+            directSurfaceView = sv
+            root.addView(sv)
+            Log.i(TAG, "Using zero-copy DirectSurfaceH264Decoder on plain SurfaceView (no EGL/GPU blit)")
+        } else {
+            val svr = SurfaceViewRenderer(this).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    Gravity.CENTER,
+                )
+                holder.addCallback(frameRateCallback)
+            }
+            surfaceViewRenderer = svr
+            root.addView(svr)
+            Log.i(TAG, "Falling back to WebRTC SurfaceViewRenderer (no hardware AVC decoder found)")
+        }
 
         // Minimal rounded top-right telemetry pill
         hudView = TextView(this).apply {
@@ -415,14 +445,44 @@ class StreamActivity : AppCompatActivity() {
         }
     }
 
+    private fun fitDirectSurfaceAspectRatio(root: FrameLayout, videoW: Int, videoH: Int) {
+        val sv = directSurfaceView ?: return
+        val rootW = root.width
+        val rootH = root.height
+        if (rootW <= 0 || rootH <= 0 || videoW <= 0 || videoH <= 0) return
+
+        val videoAspect = videoW.toFloat() / videoH.toFloat()
+        val rootAspect = rootW.toFloat() / rootH.toFloat()
+        val (targetW, targetH) = if (kotlin.math.abs(videoAspect - rootAspect) < 0.02f) {
+            ViewGroup.LayoutParams.MATCH_PARENT to ViewGroup.LayoutParams.MATCH_PARENT
+        } else if (videoAspect > rootAspect) {
+            rootW to (rootW / videoAspect).toInt()
+        } else {
+            (rootH * videoAspect).toInt() to rootH
+        }
+
+        val lp = sv.layoutParams as? FrameLayout.LayoutParams ?: return
+        if (lp.width != targetW || lp.height != targetH) {
+            lp.width = targetW
+            lp.height = targetH
+            lp.gravity = Gravity.CENTER
+            sv.layoutParams = lp
+        }
+    }
+
     private fun renderHud(s: StreamStats) {
-        val llTag = if (s.lowLatencyActive) "LL:ON" else "LL:OFF"
+        val modeTag = when {
+            s.directSurface && s.lowLatencyActive -> "ZC+LL"
+            s.directSurface -> "ZC"
+            s.lowLatencyActive -> "LL:ON"
+            else -> "LL:OFF"
+        }
         val decShort = s.decoderName.ifBlank { "hw" }.take(22)
         val line = String.format(
             Locale.US,
             "%s (%s) | %dx%d | DT %.1fms | JB %.1fms | FPS %.0f | PING %.0fms | %.1fM | FL %.1f%%",
             decShort,
-            llTag,
+            modeTag,
             s.width,
             s.height,
             s.decodeTimeMs,
@@ -435,9 +495,10 @@ class StreamActivity : AppCompatActivity() {
         if (hudVisible) hudView.text = line
         menuStatsView.text = String.format(
             Locale.US,
-            "DT %.1fms • JB %.1fms • %.0f FPS • PING %.0fms",
+            "%s • DT %.1fms • PROC %.1fms • %.0f FPS • PING %.0fms",
+            modeTag,
             s.decodeTimeMs,
-            s.jitterBufMs,
+            s.processingDelayMs,
             s.fps,
             s.pingMs,
         )

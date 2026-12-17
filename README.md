@@ -9,28 +9,30 @@ A zero-WebView, native Kotlin Xbox Cloud Gaming client for low-end Android TV / 
 > [!NOTE]
 > **Why this exists:** Budget 2 GB RAM, 32-bit (`armeabi-v7a`) Android TV sticks often have capable 4K60 hardware H.264 decoders (`c2.amlogic.avc.decoder` with `<Feature name="low-latency" />`), yet browser/WebView-based xCloud apps consume ~550 MB RAM, peg the CPU, and buffer 5–8 video frames (`95–145 ms` decode latency). Dropping Chromium WebView completely and speaking xCloud's WebRTC + binary input protocol natively unlocks hardware low-latency playback on cheap sticks.
 
-## Measured Baseline vs. Native Architecture
+## Measured Progression on Real Hardware
 
-Measured on a **Skyworth HP4609** (Android TV 14, 2 GB RAM, 32-bit `armeabi-v7a` Amlogic SoC) streaming *Battlefield 6* on the same Wi-Fi network (`PING 32–40 ms`, `0%` packet loss):
+Measured on a **Skyworth HP4609** (Android TV 14, 2 GB RAM, 32-bit `armeabi-v7a` Amlogic SoC) streaming *Battlefield 6* at `1920x1080` (~12 Mbps) on Wi-Fi (`0%` packet loss):
 
-| Metric | Chromium WebView Wrapper | `xcloud-tv-native` |
-| --- | --- | --- |
-| **Decode Time (`DT`)** | `143.8 ms` (1080p) / `94.9 ms` (720p 5M) | **`~13 ms`** (10× faster, `LL:ON`) |
-| **App + Renderer RAM** | ~557 MB (`291M` + `266M`) | ~55 MB private (~171 MB RSS incl. shared libs) |
-| **Stick CPU Headroom** | 5–9% idle (pegged) | ~65% idle |
-| **Video Decoder Path** | WebView `<video>` (no `low-latency` flag) | Direct `HardwareVideoDecoderFactory` + `KEY_LOW_LATENCY=1` + `vendor.amlogic.lowlatency.mode=1` |
-| **TV Sign-In** | Android TV WebView OAuth / OTP focus traps | Native Microsoft **Device Code OAuth** (approve on phone/Mac browser) |
-| **Gamepad Rumble** | Browser Gamepad API only | Native Android 12+ `VibratorManager` + ADB-reverse `FF_RUMBLE` bridge for `mac-usb-relay` |
-| **APK Size (`armeabi-v7a`)** | — | ~16 MB |
+| Metric | Chromium WebView Wrapper | Native v1 (`SurfaceViewRenderer` + `LL:ON`) | Native v2 (**Zero-Copy Direct-to-Surface**) |
+| --- | --- | --- | --- |
+| **Decode Time (`DT`)** | `143.8 ms` (1080p) / `94.9 ms` (720p 5M) | `14.8 ms` (`LL:ON`) | **`6.4 ms`** (`avg 6.35 ms` — **22× faster**) |
+| **Total Video Processing Delay** | — | `34.4 ms` | **`11.5 ms`** (sub-16.7 ms single-frame budget) |
+| **Frame Rate / Drops** | `~48–55 fps` / `20.1%` drops | `52 fps` / `11.97%` drops | **`59–60 fps` / `0.0%` rolling drops** (4/4,670) |
+| **GPU / EGL Blit Threads** | Heavy Chromium GPU | `16.6%` (`EglThread` + `mali-cmar`) | **`0%` — completely eliminated** |
+| **App Heap / Memory** | ~557 MB (`291M` + `266M`) | `24.2 MB` Java / `19.4 MB` Native | **`13.5 MB` Java / `16.7 MB` Native** (~52 MB private) |
+| **Video Decoder Path** | WebView `<video>` (no `low-latency`) | `HardwareVideoDecoderFactory` + `SurfaceTexture` | **Direct `MediaCodec` → `SurfaceView` HWC** (`ZC+LL`) |
+| **TV Sign-In** | Android TV WebView OAuth / OTP traps | Native Microsoft **Device Code OAuth** | Native Microsoft **Device Code OAuth** |
+| **Gamepad Rumble** | Browser Gamepad API only | Native `VibratorManager` + ADB-reverse `FF_RUMBLE` | Native `VibratorManager` + ADB-reverse `FF_RUMBLE` |
+| **APK Size (`armeabi-v7a`)** | — | ~16 MB | ~16 MB |
 
 ## Features
 
-- **Zero WebView**: Pure Kotlin + prebuilt native `libwebrtc` (`io.github.webrtc-sdk:android`) rendering straight onto a hardware `SurfaceViewRenderer`.
-- **Amlogic & Android 11+ Low-Latency `MediaCodec` Hook**: Wraps `HardwareVideoDecoderFactory` directly (bypassing `VideoDecoderFallback`) to inject `KEY_LOW_LATENCY=1`, `KEY_PRIORITY=0`, `KEY_OPERATING_RATE=0x7FFF`, and `vendor.amlogic.lowlatency.mode=1` into `MediaFormat`.
+- **Zero WebView & Zero-Copy Direct-to-Surface H.264**: Pure Kotlin + prebuilt native `libwebrtc` (`io.github.webrtc-sdk:android`) paired with a custom async `DirectSurfaceH264Decoder` that binds `MediaCodec` (`c2.amlogic.avc.decoder`) straight to a plain Android `SurfaceView`'s Hardware Composer (HWC) plane — eliminating WebRTC's 1-frame `SurfaceTexture` lock, `EglThread`, and Mali-G31 1080p GLES shader blit completely (with automatic fallback to `AmlogicLowLatencyVideoDecoderFactory` + `SurfaceViewRenderer` on devices without hardware AVC).
+- **Decoupled A/V Sync + Zero-Playout-Delay WebRTC**: Separates the remote SDP video `a=msid` sync group from audio so WebRTC never stalls low-latency video waiting for NetEq's audio jitter buffer, alongside verified `WebRTC-ZeroPlayoutDelay` / `WebRTC-ForcePlayoutDelay` field trials.
 - **Frictionless TV Auth**: Microsoft Consumer Device Code flow (`microsoft.com/devicelogin`) with automatic silent token refresh and GSSV v5 `ReadyToConnect` MSAL `/connect` support.
-- **Fast Low-RAM Library**: Uses Xbox Game Pass's lightweight `RemoteLowJade0` hydration endpoint (~20 KB per 50 titles instead of 10 MB DisplayCatalog blobs) with `RGB_565` 10 MB LRU-cached cover art and recently played games pinned first.
-- **Native Binary Input Channel**: Maps Android `KeyEvent` / `MotionEvent` directly into xCloud's little-endian binary WebRTC `input` DataChannel with configurable inner deadzone and a `View + Menu` (Select + Start) in-stream menu chord.
-- **Live Telemetry HUD**: Real-time decoder name, `LL:ON/OFF` indicator, resolution, decode time (`DT`), `FPS`, `PING`, bitrate, and frame loss.
+- **Fast Low-RAM Library with Search & Favorites**: Uses Xbox Game Pass's lightweight `RemoteLowJade0` hydration endpoint (~20 KB per 50 titles) filtered strictly by per-account `hasEntitlement`, with `RGB_565` 10 MB LRU-cached cover art, instant search, and persistent favorites (`Y` / long-press).
+- **Event-Driven Binary Input & Rumble**: Maps Android `KeyEvent` / `MotionEvent` into xCloud's little-endian binary WebRTC `input` DataChannel with 0 ms button dispatch on `THREAD_PRIORITY_URGENT_DISPLAY`, 8 ms analog coalescing, native Android 12+ `VibratorManager` rumble, and a localhost ADB-reverse `FF_RUMBLE` bridge for USB-relayed controllers.
+- **Live HUD & Localhost Telemetry Probe**: On-screen `(ZC+LL)` stats pill plus a zero-overhead `127.0.0.1:27191/metrics` HTTP probe (`mac-usb-relay/probe-metrics.sh`) for live decode, processing delay, jitter buffer, thermal, and per-thread CPU profiling over ADB.
 - **Companion Mac USB Controller Relay (`mac-usb-relay/`)**: Ultra-lightweight 512 MB Debian 13 ARM64 QEMU VM on Apple Silicon that claims non-HID Xbox GIP USB devices (wired Model 1697 or Xbox Wireless USB Adapter) and relays them to Android TV over Wi-Fi via `scrcpy --gamepad=uhid` (~6–8 ms added latency, no root required on the stick).
 
 ## Quick Start: Android TV App
@@ -83,7 +85,8 @@ TV_ADDR=<tv-ip>:5555 ./provision-vm.sh      # Installs xpad/xone + builds latest
 
 Optional companion helpers in `mac-usb-relay/`:
 - `TV_IP=<tv-ip> ./check-latency.sh` — measures VM→TV Wi-Fi RTT and real-time USB polling Hz/jitter.
-- `TV_ADDR=<tv-ip>:5555 ./tv-audio.sh` — streams uncompressed raw PCM audio from Android 11+ TV sticks to your Mac with zero CPU audio encoding on the stick.
+- `TV_ADDR=<tv-ip>:5555 ./tv-audio.sh` — streams low-latency Opus audio from Android 11+ TV sticks directly to your Mac.
+- `TV_ADDR=<tv-ip>:5555 ./probe-metrics.sh` — queries the in-app `127.0.0.1:27191/metrics` telemetry endpoint and per-thread CPU stats over ADB.
 
 ## Architecture & Engineering Notes
 

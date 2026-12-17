@@ -28,6 +28,7 @@ import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.SurfaceViewRenderer
+import org.webrtc.VideoSink
 import org.webrtc.VideoTrack
 import org.webrtc.audio.JavaAudioDeviceModule
 import java.util.concurrent.atomic.AtomicBoolean
@@ -47,15 +48,18 @@ data class StreamStats(
     val framesDropped: Long = 0L,
     val framesDecoded: Long = 0L,
     val rollingDropPct: Double = 0.0,
+    val processingDelayMs: Double = 0.0,
     val decoderName: String = "",
     val lowLatencyActive: Boolean = false,
+    val directSurface: Boolean = false,
 )
 
 class XCloudWebRtcClient(
     private val context: Context,
     private val api: XCloudApiClient,
     private val scope: CoroutineScope,
-    private val renderer: SurfaceViewRenderer,
+    private val renderer: SurfaceViewRenderer?,
+    private val directSurfaceProvider: DirectSurfaceProvider? = null,
     private val inputHandler: GamepadInputHandler,
     private val width: Int,
     private val height: Int,
@@ -89,7 +93,8 @@ class XCloudWebRtcClient(
         }
     }
 
-    private val eglBase: EglBase = EglBase.create()
+    private val eglBase: EglBase? = if (directSurfaceProvider == null) EglBase.create() else null
+    private val noOpSink = VideoSink { /* direct-surface HWC already rendered frame */ }
     private var factory: PeerConnectionFactory? = null
     private var peerConnection: PeerConnection? = null
     private var channels: ControlAndMessageChannels? = null
@@ -105,8 +110,9 @@ class XCloudWebRtcClient(
     private val pendingLocalCandidates = java.util.concurrent.CopyOnWriteArrayList<IceCandidate>()
     private val closed = AtomicBoolean(false)
 
-    // Delta tracking for real-time per-window DT, jitter buffer, drops, and bitrate
+    // Delta tracking for real-time per-window DT, processing delay, jitter buffer, drops, and bitrate
     private var prevDecodeTimeSec = 0.0
+    private var prevProcessingSec = 0.0
     private var prevFramesDecoded = 0L
     private var prevFramesDropped = 0L
     private var prevJitterBufDelaySec = 0.0
@@ -115,9 +121,10 @@ class XCloudWebRtcClient(
     private var prevStatsTsMs = 0L
 
     fun initRenderer() {
-        renderer.init(eglBase.eglBaseContext, null)
-        renderer.setEnableHardwareScaler(true)
-        renderer.setMirror(false)
+        val egl = eglBase ?: return
+        renderer?.init(egl.eglBaseContext, null)
+        renderer?.setEnableHardwareScaler(true)
+        renderer?.setMirror(false)
     }
 
     suspend fun connect(host: String, gsToken: String, sessionPath: String) {
@@ -139,8 +146,13 @@ class XCloudWebRtcClient(
             .createAudioDeviceModule()
         audioDeviceModule = adm
 
-        val decoderFactory = AmlogicLowLatencyVideoDecoderFactory(eglBase.eglBaseContext)
-        val encoderFactory = DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true)
+        val baseDecoderFactory = AmlogicLowLatencyVideoDecoderFactory(eglBase?.eglBaseContext)
+        val decoderFactory = if (directSurfaceProvider != null) {
+            DirectSurfaceVideoDecoderFactory(directSurfaceProvider, baseDecoderFactory)
+        } else {
+            baseDecoderFactory
+        }
+        val encoderFactory = DefaultVideoEncoderFactory(eglBase?.eglBaseContext, eglBase != null, false)
 
         val pcf = PeerConnectionFactory.builder()
             .setAudioDeviceModule(adm)
@@ -203,7 +215,8 @@ class XCloudWebRtcClient(
 
         onStatus("Negotiating SDP with xCloud...")
         val remoteAnswerSdp = api.exchangeSdp(host, gsToken, sessionPath, mungedOffer)
-        setRemoteDescriptionSuspend(pc, SessionDescription(SessionDescription.Type.ANSWER, remoteAnswerSdp))
+        val decoupledAnswerSdp = SdpMunger.decoupleAvSync(remoteAnswerSdp)
+        setRemoteDescriptionSuspend(pc, SessionDescription(SessionDescription.Type.ANSWER, decoupledAnswerSdp))
         sdpReady.set(true)
         onStatus("Connecting ICE media path...")
 
@@ -237,13 +250,16 @@ class XCloudWebRtcClient(
     fun close() {
         if (!closed.compareAndSet(false, true)) return
         runCatching { channels?.close() }
-        runCatching { activeVideoTrack?.removeSink(renderer) }
+        runCatching {
+            val sink: VideoSink = if (directSurfaceProvider != null) noOpSink else (renderer ?: noOpSink)
+            activeVideoTrack?.removeSink(sink)
+        }
         runCatching { peerConnection?.close() }
         runCatching { peerConnection?.dispose() }
         runCatching { factory?.dispose() }
         runCatching { audioDeviceModule?.release() }
-        runCatching { renderer.release() }
-        runCatching { eglBase.release() }
+        runCatching { renderer?.release() }
+        runCatching { eglBase?.release() }
     }
 
     private val peerObserver = object : PeerConnection.Observer {
@@ -283,18 +299,25 @@ class XCloudWebRtcClient(
         override fun onTrack(transceiver: RtpTransceiver?) {
             val track = transceiver?.receiver?.track()
             if (track is VideoTrack) {
-                Log.i(TAG, "Attached remote VideoTrack to hardware SurfaceViewRenderer")
-                activeVideoTrack = track
-                track.setEnabled(true)
-                track.addSink(renderer)
+                attachVideoTrack(track)
             }
         }
 
         override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
             val track = receiver?.track()
             if (track is VideoTrack && activeVideoTrack == null) {
-                activeVideoTrack = track
-                track.setEnabled(true)
+                attachVideoTrack(track)
+            }
+        }
+
+        private fun attachVideoTrack(track: VideoTrack) {
+            activeVideoTrack = track
+            track.setEnabled(true)
+            if (directSurfaceProvider != null) {
+                Log.i(TAG, "Attached remote VideoTrack with zero-copy DirectSurfaceH264Decoder")
+                track.addSink(noOpSink)
+            } else if (renderer != null) {
+                Log.i(TAG, "Attached remote VideoTrack to hardware SurfaceViewRenderer")
                 track.addSink(renderer)
             }
         }
@@ -438,6 +461,15 @@ class XCloudWebRtcClient(
             0.0
         }
 
+        val deltaProcSec = (totalProcessingSec - prevProcessingSec).coerceAtLeast(0.0)
+        val procMs = if (deltaFrames > 0) {
+            (deltaProcSec / deltaFrames) * 1000.0
+        } else if (framesDecoded > 0) {
+            (totalProcessingSec / framesDecoded) * 1000.0
+        } else {
+            0.0
+        }
+
         val deltaJbCount = (jitterBufEmitted - prevJitterBufEmitted).coerceAtLeast(0L)
         val deltaJbSec = (jitterBufDelaySec - prevJitterBufDelaySec).coerceAtLeast(0.0)
         val jbMs = if (deltaJbCount > 0) {
@@ -458,12 +490,17 @@ class XCloudWebRtcClient(
         prevFramesDecoded = framesDecoded
         prevFramesDropped = framesDropped
         prevDecodeTimeSec = totalDecodeSec
+        prevProcessingSec = totalProcessingSec
         prevJitterBufEmitted = jitterBufEmitted
         prevJitterBufDelaySec = jitterBufDelaySec
         prevBytesReceived = bytesReceived
         prevStatsTsMs = now
 
-        val codecLabel = LowLatencyVideoDecoder.lastCodecName.ifBlank { decoderImpl }
+        val isDirect = DirectSurfaceH264Decoder.directSurfaceActive
+        val codecLabel = DirectSurfaceH264Decoder.activeCodecName
+            .ifBlank { LowLatencyVideoDecoder.lastCodecName }
+            .ifBlank { decoderImpl }
+        val llActive = DirectSurfaceH264Decoder.lowLatencyInjected || LowLatencyVideoDecoder.lowLatencyInjected
         val statsObj = StreamStats(
             width = width,
             height = height,
@@ -476,8 +513,10 @@ class XCloudWebRtcClient(
             framesDropped = framesDropped,
             framesDecoded = framesDecoded,
             rollingDropPct = rollingDropPct,
+            processingDelayMs = procMs,
             decoderName = codecLabel,
-            lowLatencyActive = LowLatencyVideoDecoder.lowLatencyInjected,
+            lowLatencyActive = llActive,
+            directSurface = isDirect,
         )
 
         telemetryServer?.let { srv ->
@@ -495,7 +534,8 @@ class XCloudWebRtcClient(
                         put("decodeTimeMs", dtMs)
                         put("avgDecodeTimeMs", avgDtMs)
                         put("jitterBufferMs", jbMs)
-                        put("processingDelayMs", avgProcMs)
+                        put("processingDelayMs", procMs)
+                        put("avgProcessingDelayMs", avgProcMs)
                         put("assemblyTimeMs", avgAsmMs)
                         put("bitrateMbps", bitrateMbps)
                         put("framesDecoded", framesDecoded)
@@ -508,7 +548,11 @@ class XCloudWebRtcClient(
                         put("firCount", firCount)
                         put("decoder", codecLabel)
                         put("decoderImpl", decoderImpl)
-                        put("lowLatencyInjected", LowLatencyVideoDecoder.lowLatencyInjected)
+                        put("lowLatencyInjected", llActive)
+                        put("directSurface", isDirect)
+                        put("directRenderedFrames", DirectSurfaceH264Decoder.getRenderedFrames())
+                        put("directAvgDecodeMs", DirectSurfaceH264Decoder.getAvgDirectDecodeMs())
+                        put("directBackpressureDrops", DirectSurfaceH264Decoder.getBackpressureDrops())
                     })
                     put("audio", JSONObject().apply {
                         put("jitterBufferMs", audioJbMs)

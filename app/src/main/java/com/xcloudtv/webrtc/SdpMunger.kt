@@ -53,4 +53,48 @@ object SdpMunger {
             .joinToString("\r\n")
         return "$joined\r\n"
     }
+
+    /**
+     * Decouples WebRTC's A/V lip-sync group by giving the remote video m-section a distinct
+     * msid stream ID from audio. Prevents WebRTC's RtpStreamsSynchronizer from holding back
+     * low-latency video frames to wait for NetEq's ~60-80ms audio jitter buffer.
+     */
+    fun decoupleAvSync(sdp: String, videoSyncStreamId: String = "xcloud-video-nosync"): String {
+        val lines = sdp.split("\r\n", "\n").toMutableList()
+        val mVideoIdx = lines.indexOfFirst { it.startsWith("m=video ") }
+        if (mVideoIdx < 0) return sdp
+
+        val nextMediaIdx = ((mVideoIdx + 1) until lines.size)
+            .firstOrNull { lines[it].startsWith("m=") }
+            ?: lines.size
+
+        for (i in (mVideoIdx + 1) until nextMediaIdx) {
+            val line = lines[i]
+            when {
+                line.startsWith("a=msid:") -> {
+                    val body = line.removePrefix("a=msid:").trim()
+                    val parts = body.split(" ").filter { it.isNotEmpty() }
+                    lines[i] = if (parts.size >= 2) {
+                        "a=msid:$videoSyncStreamId ${parts.drop(1).joinToString(" ")}"
+                    } else {
+                        "a=msid:$videoSyncStreamId"
+                    }
+                }
+                line.startsWith("a=ssrc:") && line.contains(" msid:") -> {
+                    val prefix = line.substringBefore(" msid:")
+                    val msidBody = line.substringAfter(" msid:").trim()
+                    val parts = msidBody.split(" ").filter { it.isNotEmpty() }
+                    lines[i] = if (parts.size >= 2) {
+                        "$prefix msid:$videoSyncStreamId ${parts.drop(1).joinToString(" ")}"
+                    } else {
+                        "$prefix msid:$videoSyncStreamId"
+                    }
+                }
+            }
+        }
+
+        val joined = lines.filterIndexed { idx, line -> idx < lines.lastIndex || line.isNotEmpty() }
+            .joinToString("\r\n")
+        return "$joined\r\n"
+    }
 }

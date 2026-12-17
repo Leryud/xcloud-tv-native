@@ -33,8 +33,8 @@ flowchart LR
         Ser --> DC["WebRTC DataChannels\ninput (1.0) / control (controlV1) / message (messageV1)"]
         DC <--> Cloud["Xbox Cloud Gaming\nGSSV v5 WebRTC"]
         Cloud --> PC["libwebrtc PeerConnection\n(armeabi-v7a / arm64-v8a)"]
-        PC --> Dec["AmlogicLowLatencyVideoDecoderFactory\nHardwareVideoDecoderFactory -> c2.amlogic.avc.decoder\nlow-latency=1, priority=0, operating-rate=0x7FFF"]
-        Dec --> Surf["Direct Hardware SurfaceViewRenderer\n+ Minimal Live Telemetry HUD"]
+        PC --> Dec["DirectSurfaceH264Decoder (async URGENT_DISPLAY)\nc2.amlogic.avc.decoder\nlow-latency=1, priority=0, operating-rate=0x7FFF"]
+        Dec --> Surf["Zero-Copy Plain SurfaceView (HWC Plane)\nNo EglBase / No SurfaceTexture / No GPU Blit"]
         PC --> Aud["JavaAudioDeviceModule\nUSAGE_GAME + LowLatency"]
     end
 
@@ -71,12 +71,18 @@ In `AmlogicLowLatencyVideoDecoderFactory.kt`, we wrap **`HardwareVideoDecoderFac
 - `allow-frame-drop = 1`, `vdec-lowlatency = 1`, `vendor.low-latency.enable = 1`
 - For Amlogic codecs (`c2.amlogic.*`): `vendor.amlogic.lowlatency.mode = 1`, `vendor.amlogic.tunnel.mode = 0`
 
-### B2. Extra Low-Latency Pipeline Optimizations (Beyond Decoder `DT`)
-Per-thread profiling (`top -H`) and `libjingle_peerconnection_so.so` binary inspection surfaced four more latency & jitter wins:
-1. **Zero-Playout-Delay WebRTC C++ Field Trials**: Passing `WebRTC-ZeroPlayoutDelay/min_pacing:0ms,max_decode_queue_size:2/`, `WebRTC-ForcePlayoutDelay/min_ms:0,max_ms:0/`, and `WebRTC-Audio-MinimizeResamplingOnMobile/Enabled/` to `PeerConnectionFactory.InitializationOptions` forces WebRTC's receive jitter buffer and pacing queue toward 0 ms (observable live as `JB` in the HUD).
-2. **Event-Driven Input TX (0 ms Button Wait)**: Replacing the fixed 16 ms polling loop with immediate `THREAD_PRIORITY_URGENT_DISPLAY` dispatch on button presses (`0 ms` wait) + `8 ms` (125 Hz) analog stick coalescing + `500 ms` idle keepalive cuts ~8–16 ms of input-to-wire delay and reduces idle CPU.
-3. **No Periodic Forced Keyframe Spam**: Requesting an I-frame only once on connect (instead of every 5 s) removes periodic 5–10× larger I-frame decode and bitrate spikes.
-4. **Display VSync & Compositor Hygiene**: Calling `Surface.setFrameRate(60f, FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)` + `Window.setSustainedPerformanceMode(true)` stabilizes 60 Hz pacing, and pausing `getStats()` completely when the HUD is hidden (`View.GONE`) frees UI-thread CPU and lets `SurfaceFlinger` use a direct HWC hardware overlay.
+### B2. Zero-Copy Direct-to-Surface Decoding & Live Telemetry Wins
+Adding a localhost telemetry endpoint (`127.0.0.1:27191/metrics` via `TelemetryServer.kt` + `mac-usb-relay/probe-metrics.sh`) exposed why v1 (`SurfaceViewRenderer` + `LL:ON`) still saw `processingDelayMs = 34.4 ms`, `11.97%` frame drops (`52 fps`), and `16.6%` CPU on `EglThread` (`NI=0`) + `mali-cmar-backe`:
+- WebRTC's built-in `AndroidVideoDecoder` decodes into a `SurfaceTexture` guarded by a 1-frame `renderedTextureMetadataLock`, hands off to `decoder-texture` and `EglThread` (both at normal `NI=0` priority), and blits every 1080p frame through a Mali-G31 GLES shader + `eglSwapBuffers` before unblocking the decoder.
+- Meanwhile, shared audio/video `a=msid` stream IDs in the remote SDP answer let WebRTC's A/V synchronizer drag video behind NetEq's `~76 ms` audio jitter buffer.
+
+Two targeted changes resolved both completely:
+1. **`DirectSurfaceH264Decoder` (`DirectSurfaceH264Decoder.kt`)**: Implements `org.webrtc.VideoDecoder` directly over Android's asynchronous `MediaCodec.Callback` (on a `THREAD_PRIORITY_URGENT_DISPLAY` handler thread) configured straight onto a plain `SurfaceView`'s `Surface` with adaptive `1920x1080` bounds + low-latency vendor keys, calling `releaseOutputBuffer(index, true)` immediately so SurfaceFlinger's Hardware Composer (HWC) scans out the YUV plane directly to HDMI. Passing a zero-allocation `DirectRenderedFrameBuffer(width, height)` back to `decodeCallback.onDecodedFrame(...)` keeps WebRTC's `getStats()` 100% accurate.
+   - Verified result on Skyworth HP4609 (*Battlefield 6* 1080p @ 12 Mbps): **`DT` cut from `14.8 ms` → `6.4 ms`**, **`processingDelayMs` cut from `34.4 ms` → `11.5 ms`**, **drops cut from `11.97%` (`52 fps`) → `0.0%` (`59–60 fps`)**, **`EglThread`/`mali` CPU cut to `0%`**, and **Java heap cut from `24.2 MB` → `13.5 MB`**.
+2. **Decoupled A/V Sync (`SdpMunger.decoupleAvSync`)**: Rewrites the video m-section's `a=msid` stream ID in the remote SDP answer to `xcloud-video-nosync` (without touching audio or `cname`), preventing NetEq's audio buffer from holding back video frames.
+3. **Zero-Playout-Delay WebRTC C++ Field Trials**: Passing `WebRTC-ZeroPlayoutDelay/min_pacing:0ms,max_decode_queue_size:3/`, `WebRTC-ForcePlayoutDelay/min_ms:0,max_ms:0/`, and `WebRTC-Audio-MinimizeResamplingOnMobile/Enabled/` to `PeerConnectionFactory.InitializationOptions` keeps the video jitter buffer at `~2.6 ms`.
+4. **Event-Driven Input TX (0 ms Button Wait)**: Replacing fixed polling with immediate `THREAD_PRIORITY_URGENT_DISPLAY` dispatch on button presses (`0 ms` wait) + `8 ms` (125 Hz) analog stick coalescing + `500 ms` idle keepalive cuts ~8–16 ms of input-to-wire delay.
+5. **Display VSync & Compositor Hygiene**: `Surface.setFrameRate(60f, FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)` + `Window.setSustainedPerformanceMode(true)` lock 60 Hz pacing, and pausing `getStats()` when the HUD is hidden frees UI-thread CPU completely.
 
 ### C. Why Plain Android Views + `RGB_565` Bitmaps
 No Jetpack Compose, no React Native, no WebView:

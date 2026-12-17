@@ -21,8 +21,8 @@ if ! curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/metrics"; then
 fi
 
 echo ""
-echo "=== 2. EglRenderer Render & SwapBuffer Timings (last 3 windows) ==="
-adb -s "${TV_ADDR}" shell "logcat -d -t 150 | grep -F 'EglRenderer: Duration:' | tail -n 3" || true
+echo "=== 2. Decoder / Renderer Log Highlights (last 5 lines) ==="
+adb -s "${TV_ADDR}" shell "logcat -d | grep -E 'DirectSurfaceH264|AmlogicLowLatency|EglRenderer: Duration:' | tail -n 5" || true
 
 echo ""
 echo "=== 3. Per-Thread CPU & Memory ==="
