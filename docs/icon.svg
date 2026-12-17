@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="55%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#06281E"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="46%" r="48%">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.32"/>
+      <stop offset="65%" stop-color="#10B981" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent" x1="15%" y1="15%" x2="85%" y2="85%">
+      <stop offset="0%" stop-color="#6EE7B7"/>
+      <stop offset="50%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="bolt" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ECFDF5"/>
+      <stop offset="100%" stop-color="#A7F3D0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded obsidian tile -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#glow)"/>
+  <rect x="20" y="20" width="472" height="472" rx="108" fill="none" stroke="#1E293B" stroke-width="4"/>
+
+  <!-- Subtle speed rings -->
+  <circle cx="256" cy="256" r="184" fill="none" stroke="#10B981" stroke-opacity="0.12" stroke-width="2"/>
+  <circle cx="256" cy="256" r="154" fill="none" stroke="#34D399" stroke-opacity="0.10" stroke-width="1.5" stroke-dasharray="10 10"/>
+
+  <!-- Minimalist cloud + controller silhouette -->
+  <path d="M168 332
+           C124 332 92 300 92 258
+           C92 222 117 192 151 185
+           C163 141 203 110 251 110
+           C306 110 351 151 356 204
+           C392 208 420 237 420 273
+           C420 307 392 332 356 332
+           L326 332
+           C312 332 302 324 294 314
+           L286 304
+           C280 297 272 294 264 294
+           L248 294
+           C240 294 232 297 226 304
+           L218 314
+           C210 324 200 332 186 332 Z"
+        fill="url(#accent)"/>
+
+  <!-- Inner dark visor cutout for crisp contrast -->
+  <path d="M174 312
+           C142 312 114 289 114 258
+           C114 231 134 209 162 205
+           L170 204 L172 196
+           C181 158 213 132 251 132
+           C295 132 331 165 335 209
+           L336 218 L345 219
+           C374 222 398 243 398 273
+           C398 295 379 312 354 312
+           L327 312
+           C319 312 314 308 309 302
+           L299 290
+           C289 278 277 274 264 274
+           L248 274
+           C235 274 223 278 213 290
+           L203 302
+           C198 308 193 312 185 312 Z"
+        fill="#0B1220" fill-opacity="0.88"/>
+
+  <!-- Left D-pad cross -->
+  <rect x="163" y="230" width="14" height="44" rx="4" fill="#34D399"/>
+  <rect x="148" y="245" width="44" height="14" rx="4" fill="#34D399"/>
+
+  <!-- Center low-latency lightning/play bolt -->
+  <path d="M268 176 L236 226 L260 226 L246 266 L284 214 L259 214 Z" fill="url(#bolt)"/>
+
+  <!-- Right ABXY minimalist dots -->
+  <circle cx="342" cy="233" r="8" fill="#6EE7B7"/>
+  <circle cx="362" cy="252" r="8" fill="#34D399"/>
+  <circle cx="342" cy="271" r="8" fill="#10B981"/>
+  <circle cx="322" cy="252" r="8" fill="#34D399"/>
+
+  <!-- Subtle bottom TV bar indicator -->
+  <rect x="196" y="374" width="120" height="8" rx="4" fill="#10B981" fill-opacity="0.55"/>
+</svg>

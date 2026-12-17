@@ -1,4 +1,8 @@
-# xcloud-tv-native
+<p align="center">
+  <img src="docs/icon.svg" alt="xcloud-tv-native logo" width="128" height="128" />
+</p>
+
+<h1 align="center">xcloud-tv-native</h1>
 
 A zero-WebView, native Kotlin Xbox Cloud Gaming client for low-end Android TV / Google TV sticks — paired with an optional 512 MB headless ARM64 QEMU relay that lets pre-Bluetooth Xbox One controllers (Model 1697) work over Wi-Fi from an Apple Silicon Mac.
 
