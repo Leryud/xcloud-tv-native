@@ -3,11 +3,14 @@ package com.xcloudtv.ui
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
+import android.view.SurfaceHolder
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -64,6 +67,7 @@ class StreamActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        runCatching { window.setSustainedPerformanceMode(true) }
 
         host = intent.getStringExtra(EXTRA_HOST).orEmpty()
         gsToken = intent.getStringExtra(EXTRA_GS_TOKEN).orEmpty()
@@ -88,6 +92,7 @@ class StreamActivity : AppCompatActivity() {
             width = width,
             height = height,
             maxBitrateKbps = bitrateKbps,
+            isHudEnabled = { hudVisible },
             onStatus = { msg -> runOnUiThread { updateStatus(msg) } },
             onStats = { stats -> runOnUiThread { renderHud(stats) } },
             onDisconnected = { reason ->
@@ -174,6 +179,24 @@ class StreamActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 Gravity.CENTER,
             )
+            holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: SurfaceHolder) {
+                    runCatching {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            holder.surface.setFrameRate(
+                                60f,
+                                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                            )
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            holder.surface.setFrameRate(60f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+                        }
+                    }
+                }
+
+                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+                override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
+            })
         }
         root.addView(surfaceView)
 
@@ -275,12 +298,13 @@ class StreamActivity : AppCompatActivity() {
         val decShort = s.decoderName.ifBlank { "hw" }.take(22)
         hudView.text = String.format(
             Locale.US,
-            "%s (%s) | %dx%d | DT %.1fms | FPS %.0f | PING %.0fms | %.1fM | FL %.1f%%",
+            "%s (%s) | %dx%d | DT %.1fms | JB %.1fms | FPS %.0f | PING %.0fms | %.1fM | FL %.1f%%",
             decShort,
             llTag,
             s.width,
             s.height,
             s.decodeTimeMs,
+            s.jitterBufMs,
             s.fps,
             s.pingMs,
             s.bitrateMbps,

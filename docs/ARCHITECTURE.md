@@ -71,6 +71,13 @@ In `AmlogicLowLatencyVideoDecoderFactory.kt`, we wrap **`HardwareVideoDecoderFac
 - `allow-frame-drop = 1`, `vdec-lowlatency = 1`, `vendor.low-latency.enable = 1`
 - For Amlogic codecs (`c2.amlogic.*`): `vendor.amlogic.lowlatency.mode = 1`, `vendor.amlogic.tunnel.mode = 0`
 
+### B2. Extra Low-Latency Pipeline Optimizations (Beyond Decoder `DT`)
+Per-thread profiling (`top -H`) and `libjingle_peerconnection_so.so` binary inspection surfaced four more latency & jitter wins:
+1. **Zero-Playout-Delay WebRTC C++ Field Trials**: Passing `WebRTC-ZeroPlayoutDelay/min_pacing:0ms,max_decode_queue_size:2/`, `WebRTC-ForcePlayoutDelay/min_ms:0,max_ms:0/`, and `WebRTC-Audio-MinimizeResamplingOnMobile/Enabled/` to `PeerConnectionFactory.InitializationOptions` forces WebRTC's receive jitter buffer and pacing queue toward 0 ms (observable live as `JB` in the HUD).
+2. **Event-Driven Input TX (0 ms Button Wait)**: Replacing the fixed 16 ms polling loop with immediate `THREAD_PRIORITY_URGENT_DISPLAY` dispatch on button presses (`0 ms` wait) + `8 ms` (125 Hz) analog stick coalescing + `500 ms` idle keepalive cuts ~8–16 ms of input-to-wire delay and reduces idle CPU.
+3. **No Periodic Forced Keyframe Spam**: Requesting an I-frame only once on connect (instead of every 5 s) removes periodic 5–10× larger I-frame decode and bitrate spikes.
+4. **Display VSync & Compositor Hygiene**: Calling `Surface.setFrameRate(60f, FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)` + `Window.setSustainedPerformanceMode(true)` stabilizes 60 Hz pacing, and pausing `getStats()` completely when the HUD is hidden (`View.GONE`) frees UI-thread CPU and lets `SurfaceFlinger` use a direct HWC hardware overlay.
+
 ### C. Why Plain Android Views + `RGB_565` Bitmaps
 No Jetpack Compose, no React Native, no WebView:
 - `MainActivity` and `StreamActivity` use programmatic Android Views + `RecyclerView` + a 35-line `CoverImageLoader` backed by a 10 MB `LruCache` decoding `360x240` CDN thumbnails as **`Bitmap.Config.RGB_565`** (half the memory of `ARGB_8888`).

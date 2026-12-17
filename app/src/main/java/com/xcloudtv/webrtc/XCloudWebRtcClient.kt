@@ -38,6 +38,7 @@ data class StreamStats(
     val height: Int = 0,
     val fps: Double = 0.0,
     val decodeTimeMs: Double = 0.0,
+    val jitterBufMs: Double = 0.0,
     val pingMs: Double = 0.0,
     val jitterMs: Double = 0.0,
     val bitrateMbps: Double = 0.0,
@@ -56,18 +57,26 @@ class XCloudWebRtcClient(
     private val width: Int,
     private val height: Int,
     private val maxBitrateKbps: Int,
+    private val isHudEnabled: () -> Boolean,
     private val onStatus: (String) -> Unit,
     private val onStats: (StreamStats) -> Unit,
     private val onDisconnected: (String) -> Unit,
 ) {
     companion object {
         private const val TAG = "XCloudWebRTC"
+        // Verified compiled into io.github.webrtc-sdk:android:150.7871.10 (libjingle_peerconnection_so.so)
+        private const val LOW_LATENCY_FIELD_TRIALS =
+            "WebRTC-ZeroPlayoutDelay/min_pacing:0ms,max_decode_queue_size:2/" +
+                "WebRTC-ForcePlayoutDelay/min_ms:0,max_ms:0/" +
+                "WebRTC-Audio-MinimizeResamplingOnMobile/Enabled/"
+
         private val webrtcInitialized = AtomicBoolean(false)
 
         fun ensureInitialized(context: Context) {
             if (webrtcInitialized.compareAndSet(false, true)) {
                 PeerConnectionFactory.initialize(
                     PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
+                        .setFieldTrials(LOW_LATENCY_FIELD_TRIALS)
                         .setEnableInternalTracer(false)
                         .createInitializationOptions(),
                 )
@@ -90,9 +99,11 @@ class XCloudWebRtcClient(
     private val pendingLocalCandidates = java.util.concurrent.CopyOnWriteArrayList<IceCandidate>()
     private val closed = AtomicBoolean(false)
 
-    // Delta tracking for real-time per-second DT and bitrate
+    // Delta tracking for real-time per-second DT, jitter buffer, and bitrate
     private var prevDecodeTimeSec = 0.0
     private var prevFramesDecoded = 0L
+    private var prevJitterBufDelaySec = 0.0
+    private var prevJitterBufEmitted = 0L
     private var prevBytesReceived = 0L
     private var prevStatsTsMs = 0L
 
@@ -157,7 +168,7 @@ class XCloudWebRtcClient(
             width = width,
             height = height,
             inputHandler = inputHandler,
-            pollIntervalMs = 16L,
+            analogMinIntervalMs = 8L,
         )
         channels = chCoordinator
 
@@ -295,7 +306,8 @@ class XCloudWebRtcClient(
     private fun startStatsLoop() {
         scope.launch(Dispatchers.Default) {
             while (!closed.get()) {
-                delay(1000L)
+                delay(2000L)
+                if (!isHudEnabled()) continue
                 val pc = peerConnection ?: break
                 pc.getStats { report -> parseStatsReport(report) }
             }
@@ -320,6 +332,8 @@ class XCloudWebRtcClient(
         var totalDecodeSec = 0.0
         var framesDecoded = 0L
         var framesDropped = 0L
+        var jitterBufDelaySec = 0.0
+        var jitterBufEmitted = 0L
         var bytesReceived = 0L
         var jitterMs = 0.0
         var pingMs = 0.0
@@ -334,6 +348,8 @@ class XCloudWebRtcClient(
                 totalDecodeSec = (m["totalDecodeTime"] as? Number)?.toDouble() ?: 0.0
                 framesDecoded = (m["framesDecoded"] as? Number)?.toLong() ?: 0L
                 framesDropped = (m["framesDropped"] as? Number)?.toLong() ?: 0L
+                jitterBufDelaySec = (m["jitterBufferDelay"] as? Number)?.toDouble() ?: 0.0
+                jitterBufEmitted = (m["jitterBufferEmittedCount"] as? Number)?.toLong() ?: 0L
                 bytesReceived = (m["bytesReceived"] as? Number)?.toLong() ?: 0L
                 jitterMs = ((m["jitter"] as? Number)?.toDouble() ?: 0.0) * 1000.0
                 decoderImpl = (m["decoderImplementation"] as? String).orEmpty()
@@ -354,6 +370,16 @@ class XCloudWebRtcClient(
             0.0
         }
 
+        val deltaJbCount = (jitterBufEmitted - prevJitterBufEmitted).coerceAtLeast(0L)
+        val deltaJbSec = (jitterBufDelaySec - prevJitterBufDelaySec).coerceAtLeast(0.0)
+        val jbMs = if (deltaJbCount > 0) {
+            (deltaJbSec / deltaJbCount) * 1000.0
+        } else if (jitterBufEmitted > 0) {
+            (jitterBufDelaySec / jitterBufEmitted) * 1000.0
+        } else {
+            0.0
+        }
+
         val bitrateMbps = if (prevStatsTsMs > 0 && now > prevStatsTsMs) {
             val deltaBytes = (bytesReceived - prevBytesReceived).coerceAtLeast(0L)
             (deltaBytes * 8.0) / ((now - prevStatsTsMs) * 1000.0)
@@ -363,6 +389,8 @@ class XCloudWebRtcClient(
 
         prevFramesDecoded = framesDecoded
         prevDecodeTimeSec = totalDecodeSec
+        prevJitterBufEmitted = jitterBufEmitted
+        prevJitterBufDelaySec = jitterBufDelaySec
         prevBytesReceived = bytesReceived
         prevStatsTsMs = now
 
@@ -373,6 +401,7 @@ class XCloudWebRtcClient(
                 height = height,
                 fps = fps,
                 decodeTimeMs = dtMs,
+                jitterBufMs = jbMs,
                 pingMs = pingMs,
                 jitterMs = jitterMs,
                 bitrateMbps = bitrateMbps,

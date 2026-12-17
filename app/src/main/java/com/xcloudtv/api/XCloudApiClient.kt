@@ -67,12 +67,12 @@ class XCloudApiClient {
             onPartial?.invoke(recentTitles)
         }
 
-        // 2. Fetch full cloud catalog (cap to first 200 non-recent titles so 32-bit RAM stays tiny)
+        // 2. Fetch full cloud catalog (up to 500 titles; lightweight RemoteLowJade0 stays ~200 KB total)
         val allRaw = runCatching { getJson("https://$host/v2/titles", gsToken) }.getOrNull()
         val seenProducts = recentPairs.map { it.second }.toMutableSet()
         val otherPairs = extractTitlePairs(allRaw, isRecent = false)
             .filter { seenProducts.add(it.second) }
-            .take(200)
+            .take(500)
 
         val otherMeta = resolveProductMetaFast(otherPairs.map { it.second })
         val otherTitles = otherPairs.map { (tid, pid) ->

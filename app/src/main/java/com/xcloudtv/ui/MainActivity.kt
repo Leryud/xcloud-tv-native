@@ -5,11 +5,16 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.text.Editable
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -30,15 +35,21 @@ import kotlinx.coroutines.launch
 
 /**
  * Ultra-lightweight native Android TV launcher & Device Code login UI (zero WebView).
- * Programmatically built Android Views keep startup under 200ms and RAM ~25MB on 32-bit ARM.
+ * Includes instant search, persistent Favorites (toggle with Y button or long-press),
+ * resolution/bitrate toggle, and region selector.
  */
 class MainActivity : AppCompatActivity() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var authRepo: AuthRepository
+    private lateinit var favoritesStore: FavoritesStore
     private val api = XCloudApiClient()
 
     private var sessionAuth: XCloudSessionAuth? = null
+    private var allTitles: List<CloudTitle> = emptyList()
+    private var favoriteIds: Set<String> = emptySet()
+    private var filterMode: LibraryFilterMode = LibraryFilterMode.ALL
+    private var searchQuery: String = ""
     private var use1080p: Boolean = true // Default 1080p60 @ 12 Mbps; toggleable to 720p60 @ 8 Mbps
     private var authJob: Job? = null
 
@@ -47,16 +58,26 @@ class MainActivity : AppCompatActivity() {
     private lateinit var resToggleBtn: Button
     private lateinit var regionToggleBtn: Button
     private lateinit var signOutBtn: Button
+    private lateinit var searchBarRow: LinearLayout
+    private lateinit var searchInput: EditText
+    private lateinit var clearSearchBtn: Button
+    private lateinit var filterModeBtn: Button
     private lateinit var authPanel: LinearLayout
     private lateinit var authCodeText: TextView
     private lateinit var authHintText: TextView
     private lateinit var recyclerView: RecyclerView
+    private lateinit var footerHint: TextView
 
-    private val titleAdapter = TitleAdapter { title -> launchGame(title) }
+    private val titleAdapter = TitleAdapter(
+        onSelect = { title -> launchGame(title) },
+        onToggleFavorite = { title -> toggleFavorite(title) },
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         authRepo = AuthRepository(this)
+        favoritesStore = FavoritesStore(this)
+        favoriteIds = favoritesStore.getAll()
         buildUi()
         startAuthFlow()
     }
@@ -70,14 +91,14 @@ class MainActivity : AppCompatActivity() {
         rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#0F1117"))
-            setPadding(dp(36), dp(24), dp(36), dp(24))
+            setPadding(dp(36), dp(20), dp(36), dp(16))
         }
 
         // Top control bar
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(16))
+            setPadding(0, 0, 0, dp(12))
         }
 
         val appTitle = TextView(this).apply {
@@ -90,7 +111,7 @@ class MainActivity : AppCompatActivity() {
 
         headerStatus = TextView(this).apply {
             text = "  •  Initializing..."
-            textSize = 15f
+            textSize = 14f
             setTextColor(Color.parseColor("#94A3B8"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
@@ -115,6 +136,56 @@ class MainActivity : AppCompatActivity() {
         topBar.addView(signOutBtn)
 
         rootLayout.addView(topBar)
+
+        // Search + Filter row
+        searchBarRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(12))
+            visibility = View.GONE
+        }
+
+        searchInput = EditText(this).apply {
+            hint = "Search games..."
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(Color.parseColor("#F8FAFC"))
+            textSize = 14f
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            background = makeCardBg(focused = false, accent = "#181C26")
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnFocusChangeListener { v, hasFocus ->
+                v.background = makeCardBg(focused = hasFocus, accent = "#181C26")
+            }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: Editable?) {
+                    searchQuery = s?.toString().orEmpty()
+                    clearSearchBtn.visibility = if (searchQuery.isNotEmpty()) View.VISIBLE else View.GONE
+                    applyLibraryFilter(keepFocus = false)
+                }
+            })
+        }
+        searchBarRow.addView(searchInput)
+
+        clearSearchBtn = makeTopButton("Clear") {
+            searchInput.setText("")
+            searchInput.requestFocus()
+        }.apply {
+            visibility = View.GONE
+        }
+        searchBarRow.addView(clearSearchBtn)
+
+        filterModeBtn = makeTopButton(filterMode.label) {
+            filterMode = filterMode.next()
+            filterModeBtn.text = filterMode.label
+            applyLibraryFilter(keepFocus = false)
+        }
+        searchBarRow.addView(filterModeBtn)
+
+        rootLayout.addView(searchBarRow)
 
         // Device Code Auth Panel
         authPanel = LinearLayout(this).apply {
@@ -149,6 +220,7 @@ class MainActivity : AppCompatActivity() {
         recyclerView = RecyclerView(this).apply {
             layoutManager = GridLayoutManager(this@MainActivity, 4)
             adapter = titleAdapter
+            itemAnimator = null // Avoid focus jumps & extra frames on 32-bit ARM
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
@@ -158,6 +230,16 @@ class MainActivity : AppCompatActivity() {
         }
         rootLayout.addView(recyclerView)
 
+        footerHint = TextView(this).apply {
+            text = "A: Play   •   Y / Menu: Toggle Favorite ♥   •   In-game View+Menu: Overlay & Stats HUD"
+            textSize = 12f
+            setTextColor(Color.parseColor("#64748B"))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, 0)
+            visibility = View.GONE
+        }
+        rootLayout.addView(footerHint)
+
         setContentView(rootLayout)
     }
 
@@ -165,6 +247,8 @@ class MainActivity : AppCompatActivity() {
         authJob?.cancel()
         authJob = scope.launch {
             recyclerView.visibility = View.GONE
+            searchBarRow.visibility = View.GONE
+            footerHint.visibility = View.GONE
             authPanel.visibility = View.GONE
 
             if (authRepo.hasSavedRefreshToken()) {
@@ -206,25 +290,44 @@ class MainActivity : AppCompatActivity() {
         try {
             val titles = api.fetchTitles(auth.host, auth.gsToken) { partial ->
                 runOnUiThread {
-                    titleAdapter.submit(partial)
+                    allTitles = partial
+                    searchBarRow.visibility = View.VISIBLE
                     recyclerView.visibility = View.VISIBLE
+                    footerHint.visibility = View.VISIBLE
+                    applyLibraryFilter(keepFocus = true)
                     headerStatus.text = "  •  ${partial.size} recent titles (loading full catalog...)"
-                    recyclerView.post {
-                        recyclerView.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
-                    }
                 }
             }
-            titleAdapter.submit(titles)
+            allTitles = titles
+            searchBarRow.visibility = View.VISIBLE
             recyclerView.visibility = View.VISIBLE
-            headerStatus.text = "  •  ${titles.size} titles ready (${auth.host.substringBefore('.')})"
-            if (recyclerView.focusedChild == null) {
-                recyclerView.post {
-                    recyclerView.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
-                }
-            }
+            footerHint.visibility = View.VISIBLE
+            applyLibraryFilter(keepFocus = false)
         } catch (e: Exception) {
             headerStatus.text = "  •  Failed loading titles: ${e.message}"
         }
+    }
+
+    private fun applyLibraryFilter(keepFocus: Boolean) {
+        val filtered = TitleLibraryFilter.filterAndSort(
+            titles = allTitles,
+            favoriteProductIds = favoriteIds,
+            mode = filterMode,
+            query = searchQuery,
+        )
+        titleAdapter.submit(filtered, favoriteIds)
+        val regionTag = sessionAuth?.host?.substringBefore('.').orEmpty()
+        headerStatus.text = "  •  ${filtered.size}/${allTitles.size} titles • ♥ ${favoriteIds.size} ($regionTag)"
+        if (keepFocus || (recyclerView.focusedChild == null && !searchInput.hasFocus())) {
+            recyclerView.post {
+                recyclerView.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
+            }
+        }
+    }
+
+    private fun toggleFavorite(title: CloudTitle) {
+        favoriteIds = favoritesStore.toggle(title.productId)
+        applyLibraryFilter(keepFocus = false)
     }
 
     private fun cycleRegion() {
@@ -288,12 +391,15 @@ class MainActivity : AppCompatActivity() {
 
     private inner class TitleAdapter(
         private val onSelect: (CloudTitle) -> Unit,
+        private val onToggleFavorite: (CloudTitle) -> Unit,
     ) : RecyclerView.Adapter<TitleAdapter.VH>() {
 
         private var items: List<CloudTitle> = emptyList()
+        private var favs: Set<String> = emptySet()
 
-        fun submit(list: List<CloudTitle>) {
+        fun submit(list: List<CloudTitle>, favorites: Set<String>) {
             items = list
+            favs = favorites
             notifyDataSetChanged()
         }
 
@@ -307,7 +413,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(dp(3), dp(3), dp(3), dp(3))
                 layoutParams = RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(148),
+                    dp(144),
                 ).apply {
                     setMargins(dp(7), dp(7), dp(7), dp(7))
                 }
@@ -344,7 +450,13 @@ class MainActivity : AppCompatActivity() {
 
         override fun onBindViewHolder(holder: VH, position: Int) {
             val item = items[position]
-            holder.label.text = if (item.isRecent) "★ ${item.name}" else item.name
+            val isFav = item.productId in favs
+            val prefix = when {
+                isFav -> "♥ "
+                item.isRecent -> "★ "
+                else -> ""
+            }
+            holder.label.text = "$prefix${item.name}"
             CoverImageLoader.load(scope, holder.image, item.imageUrl)
             holder.card.setOnFocusChangeListener { v, hasFocus ->
                 v.background = makeCardBg(focused = hasFocus)
@@ -353,6 +465,20 @@ class MainActivity : AppCompatActivity() {
                 v.elevation = if (hasFocus) dp(8).toFloat() else 0f
             }
             holder.card.setOnClickListener { onSelect(item) }
+            holder.card.setOnLongClickListener {
+                onToggleFavorite(item)
+                true
+            }
+            holder.card.setOnKeyListener { _, keyCode, event ->
+                if (event.action == KeyEvent.ACTION_DOWN &&
+                    (keyCode == KeyEvent.KEYCODE_BUTTON_Y || keyCode == KeyEvent.KEYCODE_MENU)
+                ) {
+                    onToggleFavorite(item)
+                    true
+                } else {
+                    false
+                }
+            }
         }
 
         override fun getItemCount(): Int = items.size

@@ -18,6 +18,12 @@ class GamepadInputHandler(
     private val stateRef = AtomicReference(GamepadFrame())
     @Volatile
     private var chordTriggered = false
+    @Volatile
+    private var onStateChanged: ((GamepadFrame, Boolean) -> Unit)? = null
+
+    fun setStateChangeListener(listener: ((frame: GamepadFrame, immediate: Boolean) -> Unit)?) {
+        onStateChanged = listener
+    }
 
     fun snapshot(): GamepadFrame = stateRef.get()
 
@@ -54,6 +60,9 @@ class GamepadInputHandler(
         }
 
         val current = stateRef.get()
+        if (handled) {
+            onStateChanged?.invoke(current, true)
+        }
         if (current.view && current.menu) {
             if (!chordTriggered) {
                 chordTriggered = true
@@ -90,7 +99,7 @@ class GamepadInputHandler(
         val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
         val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
 
-        updateState { cur ->
+        val changed = updateState { cur ->
             cur.copy(
                 leftThumbX = lx,
                 leftThumbY = ly,
@@ -104,6 +113,9 @@ class GamepadInputHandler(
                 dpadDown = hatY > 0.5f,
             )
         }
+        if (changed) {
+            onStateChanged?.invoke(stateRef.get(), false)
+        }
         return true
     }
 
@@ -115,6 +127,7 @@ class GamepadInputHandler(
         while (true) {
             val prev = stateRef.get()
             val next = transform(prev)
+            if (prev == next) return false
             if (stateRef.compareAndSet(prev, next)) return true
         }
     }

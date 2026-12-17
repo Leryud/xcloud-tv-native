@@ -1,5 +1,7 @@
 package com.xcloudtv.input
 
+import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
@@ -9,23 +11,26 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Coordinates xCloud's `message`, `control`, and `input` WebRTC DataChannels:
  * 1. Sends `messageV1` Handshake on `message` channel open.
  * 2. On `HandshakeAck`, authorizes `control`, announces gamepad 0, sends screen dimensions,
- *    and starts the binary `input` DataChannel loop.
+ *    and enables event-driven binary `input` dispatch (0ms delay on button presses, 8ms coalesce
+ *    on analog stick moves, 500ms keepalive when idle).
  */
 class ControlAndMessageChannels(
     private val width: Int,
     private val height: Int,
     private val inputHandler: GamepadInputHandler,
-    private val pollIntervalMs: Long = 16L, // 60 Hz default (lowest CPU on stick)
+    private val analogMinIntervalMs: Long = 8L, // max 125 Hz analog sends, 0ms delay on buttons
 ) {
     companion object {
         private const val TAG = "XCloudChannels"
         private const val CONTROL_ACCESS_KEY = "4BDB3609-C1F1-4195-9B37-FEFF45DA8B8E"
+        private const val KEEPALIVE_INTERVAL_MS = 500L
     }
 
     private var messageChannel: DataChannel? = null
@@ -34,9 +39,16 @@ class ControlAndMessageChannels(
 
     private val sequence = AtomicInteger(0)
     private val rumbleController = GamepadRumbleController()
-    private val scheduler = Executors.newSingleThreadScheduledExecutor()
-    private var inputLoopFuture: ScheduledFuture<*>? = null
-    private var keyframeFuture: ScheduledFuture<*>? = null
+    private val scheduler = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
+            r.run()
+        }, "xcloud-input-tx")
+    }
+    private var keepaliveFuture: ScheduledFuture<*>? = null
+    private val analogFlushScheduled = AtomicBoolean(false)
+    @Volatile
+    private var lastSendElapsedMs = 0L
     @Volatile
     private var handshakeDone = false
     @Volatile
@@ -106,8 +118,8 @@ class ControlAndMessageChannels(
     }
 
     fun close() {
-        inputLoopFuture?.cancel(true)
-        keyframeFuture?.cancel(true)
+        inputHandler.setStateChangeListener(null)
+        keepaliveFuture?.cancel(true)
         rumbleController.close()
         scheduler.shutdownNow()
     }
@@ -158,16 +170,8 @@ class ControlAndMessageChannels(
                 put("wasAdded", true)
             }.toString(),
         )
+        // Request a single initial keyframe on connect (avoiding periodic I-frame spikes every 5s)
         requestKeyframe()
-
-        if (keyframeFuture == null) {
-            keyframeFuture = scheduler.scheduleAtFixedRate(
-                { requestKeyframe() },
-                5L,
-                5L,
-                TimeUnit.SECONDS,
-            )
-        }
     }
 
     private fun sendSystemConfig() {
@@ -242,28 +246,45 @@ class ControlAndMessageChannels(
             maxTouchpoints = 0,
         )
         sendBinary(dc, metaBytes)
-        Log.i(TAG, "Sent input ClientMetadata — starting ${1000 / pollIntervalMs}Hz gamepad loop")
+        Log.i(TAG, "Sent input ClientMetadata — event-driven gamepad dispatch active (0ms button / ${analogMinIntervalMs}ms analog)")
 
-        // 2. Periodic gamepad state loop
-        var lastFrame: GamepadFrame? = null
-        var ticksSinceSend = 0
-        inputLoopFuture = scheduler.scheduleAtFixedRate({
-            val ch = inputChannel ?: return@scheduleAtFixedRate
-            if (ch.state() != DataChannel.State.OPEN) return@scheduleAtFixedRate
-            val cur = inputHandler.snapshot()
-            ticksSinceSend++
-            // Send immediately on any state change, or every ~500ms as keepalive
-            if (cur != lastFrame || ticksSinceSend >= 30) {
-                lastFrame = cur
-                ticksSinceSend = 0
-                val pkt = InputPacketSerializer.buildGamepadPacket(
-                    sequence = sequence.incrementAndGet(),
-                    timestampMs = inputHandler.uptimeMs(),
-                    frame = cur,
-                )
-                sendBinary(ch, pkt)
+        // 2. Event-driven immediate dispatch (0ms latency on button presses, 8ms coalesce on stick moves)
+        inputHandler.setStateChangeListener { frame, immediate ->
+            if (immediate) {
+                scheduler.execute { transmitFrame(frame) }
+            } else {
+                val elapsed = SystemClock.elapsedRealtime() - lastSendElapsedMs
+                if (elapsed >= analogMinIntervalMs) {
+                    scheduler.execute { transmitFrame(inputHandler.snapshot()) }
+                } else if (analogFlushScheduled.compareAndSet(false, true)) {
+                    val delay = (analogMinIntervalMs - elapsed).coerceAtLeast(1L)
+                    scheduler.schedule({
+                        analogFlushScheduled.set(false)
+                        transmitFrame(inputHandler.snapshot())
+                    }, delay, TimeUnit.MILLISECONDS)
+                }
             }
-        }, 16L, pollIntervalMs, TimeUnit.MILLISECONDS)
+        }
+
+        // 3. Low-overhead keepalive only when idle
+        keepaliveFuture = scheduler.scheduleAtFixedRate({
+            val idleMs = SystemClock.elapsedRealtime() - lastSendElapsedMs
+            if (idleMs >= KEEPALIVE_INTERVAL_MS) {
+                transmitFrame(inputHandler.snapshot())
+            }
+        }, KEEPALIVE_INTERVAL_MS, KEEPALIVE_INTERVAL_MS, TimeUnit.MILLISECONDS)
+    }
+
+    private fun transmitFrame(frame: GamepadFrame) {
+        val ch = inputChannel ?: return
+        if (ch.state() != DataChannel.State.OPEN) return
+        lastSendElapsedMs = SystemClock.elapsedRealtime()
+        val pkt = InputPacketSerializer.buildGamepadPacket(
+            sequence = sequence.incrementAndGet(),
+            timestampMs = inputHandler.uptimeMs(),
+            frame = frame,
+        )
+        sendBinary(ch, pkt)
     }
 
     private fun generateMessage(target: String, content: JSONObject): String {
