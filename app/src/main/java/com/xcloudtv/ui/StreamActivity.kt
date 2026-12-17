@@ -23,6 +23,7 @@ import androidx.appcompat.app.AppCompatActivity
 import com.xcloudtv.api.XCloudApiClient
 import com.xcloudtv.auth.AuthRepository
 import com.xcloudtv.input.GamepadInputHandler
+import com.xcloudtv.telemetry.TelemetryServer
 import com.xcloudtv.webrtc.StreamStats
 import com.xcloudtv.webrtc.XCloudWebRtcClient
 import kotlinx.coroutines.CoroutineScope
@@ -68,6 +69,7 @@ class StreamActivity : AppCompatActivity() {
     private lateinit var inputHandler: GamepadInputHandler
 
     private var webrtcClient: XCloudWebRtcClient? = null
+    private var telemetryServer: TelemetryServer? = null
     private var host = ""
     private var gsToken = ""
     private var sessionPath: String? = null
@@ -93,6 +95,21 @@ class StreamActivity : AppCompatActivity() {
 
         buildUi(titleName)
 
+        val telemetry = TelemetryServer(
+            context = this,
+            onRequestKeyframe = { webrtcClient?.requestKeyframe() },
+            onSetHudVisible = { visible ->
+                runOnUiThread {
+                    hudVisible = visible
+                    hudView.visibility = if (visible) View.VISIBLE else View.GONE
+                    hudToggleBtn.text = if (visible) "Hide Stats HUD" else "Show Stats HUD"
+                }
+            },
+            onForceStatsSample = { done -> webrtcClient?.sampleStatsNow(done) },
+        )
+        telemetry.start()
+        telemetryServer = telemetry
+
         val client = XCloudWebRtcClient(
             context = this,
             api = api,
@@ -103,6 +120,7 @@ class StreamActivity : AppCompatActivity() {
             height = height,
             maxBitrateKbps = bitrateKbps,
             isHudEnabled = { hudVisible || menuOverlay.visibility == View.VISIBLE },
+            telemetryServer = telemetry,
             onStatus = { msg -> runOnUiThread { updateStatus(msg) } },
             onStats = { stats -> runOnUiThread { renderHud(stats) } },
             onSessionEnded = { reason, graceful ->
@@ -191,6 +209,7 @@ class StreamActivity : AppCompatActivity() {
         super.onDestroy()
         val path = sessionPath
         sessionPath = null
+        telemetryServer?.stop()
         webrtcClient?.close()
         if (path != null) {
             CoroutineScope(Dispatchers.IO).launch {

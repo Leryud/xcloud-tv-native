@@ -7,10 +7,12 @@ import com.xcloudtv.api.RemoteIceCandidate
 import com.xcloudtv.api.XCloudApiClient
 import com.xcloudtv.input.ControlAndMessageChannels
 import com.xcloudtv.input.GamepadInputHandler
+import com.xcloudtv.telemetry.TelemetryServer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
@@ -59,6 +61,7 @@ class XCloudWebRtcClient(
     private val height: Int,
     private val maxBitrateKbps: Int,
     private val isHudEnabled: () -> Boolean,
+    private val telemetryServer: TelemetryServer? = null,
     private val onStatus: (String) -> Unit,
     private val onStats: (StreamStats) -> Unit,
     private val onSessionEnded: (String, Boolean) -> Unit,
@@ -219,6 +222,18 @@ class XCloudWebRtcClient(
         channels?.sendXboxGuideTap()
     }
 
+    fun sampleStatsNow(onComplete: (() -> Unit)? = null) {
+        val pc = peerConnection
+        if (pc == null || closed.get()) {
+            onComplete?.invoke()
+            return
+        }
+        pc.getStats { report ->
+            parseStatsReport(report)
+            onComplete?.invoke()
+        }
+    }
+
     fun close() {
         if (!closed.compareAndSet(false, true)) return
         runCatching { channels?.close() }
@@ -350,14 +365,28 @@ class XCloudWebRtcClient(
         var height = 0
         var fps = 0.0
         var totalDecodeSec = 0.0
+        var totalProcessingSec = 0.0
+        var totalAssemblySec = 0.0
+        var framesAssembled = 0L
         var framesDecoded = 0L
         var framesDropped = 0L
+        var keyFramesDecoded = 0L
+        var videoPacketsLost = 0L
+        var nackCount = 0L
+        var pliCount = 0L
+        var firCount = 0L
         var jitterBufDelaySec = 0.0
         var jitterBufEmitted = 0L
         var bytesReceived = 0L
         var jitterMs = 0.0
         var pingMs = 0.0
+        var availIncomingBps = 0.0
         var decoderImpl = ""
+        var audioJbDelaySec = 0.0
+        var audioJbEmitted = 0L
+        var audioPacketsLost = 0L
+        var audioConcealed = 0L
+        var audioTotalSamples = 0L
 
         for (stat in report.statsMap.values) {
             val m = stat.members
@@ -366,16 +395,31 @@ class XCloudWebRtcClient(
                 height = (m["frameHeight"] as? Number)?.toInt() ?: 0
                 fps = (m["framesPerSecond"] as? Number)?.toDouble() ?: 0.0
                 totalDecodeSec = (m["totalDecodeTime"] as? Number)?.toDouble() ?: 0.0
+                totalProcessingSec = (m["totalProcessingDelay"] as? Number)?.toDouble() ?: 0.0
+                totalAssemblySec = (m["totalAssemblyTime"] as? Number)?.toDouble() ?: 0.0
+                framesAssembled = (m["framesAssembledFromMultiplePackets"] as? Number)?.toLong() ?: 0L
                 framesDecoded = (m["framesDecoded"] as? Number)?.toLong() ?: 0L
                 framesDropped = (m["framesDropped"] as? Number)?.toLong() ?: 0L
+                keyFramesDecoded = (m["keyFramesDecoded"] as? Number)?.toLong() ?: 0L
+                videoPacketsLost = (m["packetsLost"] as? Number)?.toLong() ?: 0L
+                nackCount = (m["nackCount"] as? Number)?.toLong() ?: 0L
+                pliCount = (m["pliCount"] as? Number)?.toLong() ?: 0L
+                firCount = (m["firCount"] as? Number)?.toLong() ?: 0L
                 jitterBufDelaySec = (m["jitterBufferDelay"] as? Number)?.toDouble() ?: 0.0
                 jitterBufEmitted = (m["jitterBufferEmittedCount"] as? Number)?.toLong() ?: 0L
                 bytesReceived = (m["bytesReceived"] as? Number)?.toLong() ?: 0L
                 jitterMs = ((m["jitter"] as? Number)?.toDouble() ?: 0.0) * 1000.0
                 decoderImpl = (m["decoderImplementation"] as? String).orEmpty()
+            } else if (stat.type == "inbound-rtp" && m["kind"] == "audio") {
+                audioJbDelaySec = (m["jitterBufferDelay"] as? Number)?.toDouble() ?: 0.0
+                audioJbEmitted = (m["jitterBufferEmittedCount"] as? Number)?.toLong() ?: 0L
+                audioPacketsLost = (m["packetsLost"] as? Number)?.toLong() ?: 0L
+                audioConcealed = (m["concealedSamples"] as? Number)?.toLong() ?: 0L
+                audioTotalSamples = (m["totalSamplesReceived"] as? Number)?.toLong() ?: 0L
             } else if (stat.type == "candidate-pair" && m["nominated"] == true) {
                 val rttSec = (m["currentRoundTripTime"] as? Number)?.toDouble() ?: 0.0
                 if (rttSec > 0.0) pingMs = rttSec * 1000.0
+                availIncomingBps = (m["availableIncomingBitrate"] as? Number)?.toDouble() ?: 0.0
             }
         }
 
@@ -420,23 +464,74 @@ class XCloudWebRtcClient(
         prevStatsTsMs = now
 
         val codecLabel = LowLatencyVideoDecoder.lastCodecName.ifBlank { decoderImpl }
-        onStats(
-            StreamStats(
-                width = width,
-                height = height,
-                fps = fps,
-                decodeTimeMs = dtMs,
-                jitterBufMs = jbMs,
-                pingMs = pingMs,
-                jitterMs = jitterMs,
-                bitrateMbps = bitrateMbps,
-                framesDropped = framesDropped,
-                framesDecoded = framesDecoded,
-                rollingDropPct = rollingDropPct,
-                decoderName = codecLabel,
-                lowLatencyActive = LowLatencyVideoDecoder.lowLatencyInjected,
-            ),
+        val statsObj = StreamStats(
+            width = width,
+            height = height,
+            fps = fps,
+            decodeTimeMs = dtMs,
+            jitterBufMs = jbMs,
+            pingMs = pingMs,
+            jitterMs = jitterMs,
+            bitrateMbps = bitrateMbps,
+            framesDropped = framesDropped,
+            framesDecoded = framesDecoded,
+            rollingDropPct = rollingDropPct,
+            decoderName = codecLabel,
+            lowLatencyActive = LowLatencyVideoDecoder.lowLatencyInjected,
         )
+
+        telemetryServer?.let { srv ->
+            val avgDtMs = if (framesDecoded > 0) (totalDecodeSec / framesDecoded) * 1000.0 else 0.0
+            val avgProcMs = if (framesDecoded > 0) (totalProcessingSec / framesDecoded) * 1000.0 else 0.0
+            val avgAsmMs = if (framesAssembled > 0) (totalAssemblySec / framesAssembled) * 1000.0 else 0.0
+            val audioJbMs = if (audioJbEmitted > 0) (audioJbDelaySec / audioJbEmitted) * 1000.0 else 0.0
+            val inputM = channels?.getInputMetrics()
+            srv.updateSnapshot(
+                JSONObject().apply {
+                    put("video", JSONObject().apply {
+                        put("width", width)
+                        put("height", height)
+                        put("fps", fps)
+                        put("decodeTimeMs", dtMs)
+                        put("avgDecodeTimeMs", avgDtMs)
+                        put("jitterBufferMs", jbMs)
+                        put("processingDelayMs", avgProcMs)
+                        put("assemblyTimeMs", avgAsmMs)
+                        put("bitrateMbps", bitrateMbps)
+                        put("framesDecoded", framesDecoded)
+                        put("framesDropped", framesDropped)
+                        put("rollingDropPct", rollingDropPct)
+                        put("keyFramesDecoded", keyFramesDecoded)
+                        put("packetsLost", videoPacketsLost)
+                        put("nackCount", nackCount)
+                        put("pliCount", pliCount)
+                        put("firCount", firCount)
+                        put("decoder", codecLabel)
+                        put("decoderImpl", decoderImpl)
+                        put("lowLatencyInjected", LowLatencyVideoDecoder.lowLatencyInjected)
+                    })
+                    put("audio", JSONObject().apply {
+                        put("jitterBufferMs", audioJbMs)
+                        put("packetsLost", audioPacketsLost)
+                        put("concealedSamples", audioConcealed)
+                        put("totalSamples", audioTotalSamples)
+                    })
+                    put("network", JSONObject().apply {
+                        put("pingMs", pingMs)
+                        put("jitterMs", jitterMs)
+                        put("availableIncomingMbps", availIncomingBps / 1_000_000.0)
+                        put("host", host)
+                    })
+                    put("input", JSONObject().apply {
+                        put("packetsSent", inputM?.packetsSent ?: 0L)
+                        put("rumblePacketsReceived", inputM?.rumblePacketsReceived ?: 0L)
+                        put("lastDispatchUs", inputM?.lastDispatchUs ?: 0L)
+                    })
+                },
+            )
+        }
+
+        onStats(statsObj)
     }
 
     private suspend fun createOfferSuspend(pc: PeerConnection): SessionDescription =

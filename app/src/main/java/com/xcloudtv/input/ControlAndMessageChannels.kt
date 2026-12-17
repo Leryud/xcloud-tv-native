@@ -13,6 +13,13 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+data class InputMetrics(
+    val packetsSent: Long,
+    val rumblePacketsReceived: Long,
+    val lastDispatchUs: Long,
+)
 
 /**
  * Coordinates xCloud's `message`, `control`, and `input` WebRTC DataChannels:
@@ -38,6 +45,9 @@ class ControlAndMessageChannels(
     private var inputChannel: DataChannel? = null
 
     private val sequence = AtomicInteger(0)
+    private val packetsSent = AtomicLong(0)
+    private val rumblePacketsReceived = AtomicLong(0)
+    private val lastDispatchUs = AtomicLong(0)
     private val rumbleController = GamepadRumbleController()
     private val scheduler = Executors.newSingleThreadScheduledExecutor { r ->
         Thread({
@@ -103,6 +113,7 @@ class ControlAndMessageChannels(
                 buffer.data.get(bytes)
                 val vib = InputPacketSerializer.parseVibrationPacket(bytes)
                 if (vib != null) {
+                    rumblePacketsReceived.incrementAndGet()
                     rumbleController.handleVibration(vib)
                 }
             }
@@ -131,6 +142,12 @@ class ControlAndMessageChannels(
             transmitFrame(inputHandler.snapshot().copy(nexus = false))
         }, 120L, TimeUnit.MILLISECONDS)
     }
+
+    fun getInputMetrics(): InputMetrics = InputMetrics(
+        packetsSent = packetsSent.get(),
+        rumblePacketsReceived = rumblePacketsReceived.get(),
+        lastDispatchUs = lastDispatchUs.get(),
+    )
 
     fun close() {
         inputHandler.setStateChangeListener(null)
@@ -265,17 +282,18 @@ class ControlAndMessageChannels(
 
         // 2. Event-driven immediate dispatch (0ms latency on button presses, 8ms coalesce on stick moves)
         inputHandler.setStateChangeListener { frame, immediate ->
+            val eventNano = System.nanoTime()
             if (immediate) {
-                scheduler.execute { transmitFrame(frame) }
+                scheduler.execute { transmitFrame(frame, eventNano) }
             } else {
                 val elapsed = SystemClock.elapsedRealtime() - lastSendElapsedMs
                 if (elapsed >= analogMinIntervalMs) {
-                    scheduler.execute { transmitFrame(inputHandler.snapshot()) }
+                    scheduler.execute { transmitFrame(inputHandler.snapshot(), eventNano) }
                 } else if (analogFlushScheduled.compareAndSet(false, true)) {
                     val delay = (analogMinIntervalMs - elapsed).coerceAtLeast(1L)
                     scheduler.schedule({
                         analogFlushScheduled.set(false)
-                        transmitFrame(inputHandler.snapshot())
+                        transmitFrame(inputHandler.snapshot(), eventNano)
                     }, delay, TimeUnit.MILLISECONDS)
                 }
             }
@@ -290,7 +308,7 @@ class ControlAndMessageChannels(
         }, KEEPALIVE_INTERVAL_MS, KEEPALIVE_INTERVAL_MS, TimeUnit.MILLISECONDS)
     }
 
-    private fun transmitFrame(frame: GamepadFrame) {
+    private fun transmitFrame(frame: GamepadFrame, eventNano: Long = 0L) {
         val ch = inputChannel ?: return
         if (ch.state() != DataChannel.State.OPEN) return
         lastSendElapsedMs = SystemClock.elapsedRealtime()
@@ -300,6 +318,10 @@ class ControlAndMessageChannels(
             frame = frame,
         )
         sendBinary(ch, pkt)
+        packetsSent.incrementAndGet()
+        if (eventNano > 0L) {
+            lastDispatchUs.set((System.nanoTime() - eventNano) / 1000L)
+        }
     }
 
     private fun generateMessage(target: String, content: JSONObject): String {
