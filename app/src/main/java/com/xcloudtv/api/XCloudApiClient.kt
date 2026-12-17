@@ -35,6 +35,8 @@ data class RemoteIceCandidate(
 class XCloudApiClient {
     companion object {
         private const val TAG = "XCloudApi"
+        // Official Microsoft Game Pass Cloud Gaming catalog SIGL (excludes unowned BYOG games)
+        private const val GAMEPASS_CLOUD_SIGL_ID = "29a81209-df6f-41fd-a528-2ae6b91f719c"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     }
 
@@ -49,17 +51,17 @@ class XCloudApiClient {
         onPartial: ((List<CloudTitle>) -> Unit)? = null,
     ): List<CloudTitle> = withContext(Dispatchers.IO) {
         val recentRaw = runCatching { getJson("https://$host/v2/titles/mru?mr=25", gsToken) }.getOrNull()
-        val recentPairs = extractTitlePairs(recentRaw, isRecent = true)
+        val recentEntries = extractTitleEntries(recentRaw)
 
         // 1. Immediately resolve & emit recently played titles (< 1s)
-        val recentMeta = resolveProductMetaFast(recentPairs.map { it.second })
-        val recentTitles = recentPairs.map { (tid, pid) ->
-            val meta = recentMeta[pid]
+        val recentMeta = resolveProductMetaFast(recentEntries.map { it.productId })
+        val recentTitles = recentEntries.map { e ->
+            val meta = recentMeta[e.productId]
             CloudTitle(
-                titleId = tid,
-                productId = pid,
-                name = meta?.first ?: tid,
-                imageUrl = meta?.second.orEmpty(),
+                titleId = e.titleId,
+                productId = e.productId,
+                name = meta?.title ?: e.titleId,
+                imageUrl = meta?.imageUrl.orEmpty(),
                 isRecent = true,
             )
         }
@@ -67,21 +69,39 @@ class XCloudApiClient {
             onPartial?.invoke(recentTitles)
         }
 
-        // 2. Fetch full cloud catalog (up to 500 titles; lightweight RemoteLowJade0 stays ~200 KB total)
+        // 2. Fetch full /v2/titles + official Game Pass Cloud SIGL to filter out unowned BYOG titles
         val allRaw = runCatching { getJson("https://$host/v2/titles", gsToken) }.getOrNull()
-        val seenProducts = recentPairs.map { it.second }.toMutableSet()
-        val otherPairs = extractTitlePairs(allRaw, isRecent = false)
-            .filter { seenProducts.add(it.second) }
-            .take(500)
+        val allEntries = extractTitleEntries(allRaw)
+        val gamePassSiglIds = fetchGamePassCloudSiglIds()
 
-        val otherMeta = resolveProductMetaFast(otherPairs.map { it.second })
-        val otherTitles = otherPairs.map { (tid, pid) ->
-            val meta = otherMeta[pid]
+        val hasExplicitEntitlements = allEntries.any { it.hasEntitlement != null }
+        val seenProducts = recentEntries.map { it.productId }.toMutableSet()
+
+        val playableOther = allEntries.filter { entry ->
+            if (!seenProducts.add(entry.productId)) return@filter false
+            when {
+                hasExplicitEntitlements -> entry.hasEntitlement == true
+                gamePassSiglIds.isNotEmpty() -> entry.productId in gamePassSiglIds
+                else -> true
+            }
+        }.take(600)
+
+        Log.i(
+            TAG,
+            "Library filter: total=${allEntries.size}, sigl=${gamePassSiglIds.size}, " +
+                "hasEntitlementField=$hasExplicitEntitlements, playable=${recentEntries.size + playableOther.size}",
+        )
+
+        val otherMeta = resolveProductMetaFast(playableOther.map { it.productId })
+        val otherTitles = playableOther.mapNotNull { e ->
+            val meta = otherMeta[e.productId]
+            // Secondary safeguard: drop titles that are exclusively BYOG (no Game Pass tier / F2P)
+            if (!hasExplicitEntitlements && meta != null && meta.isByogOnly) return@mapNotNull null
             CloudTitle(
-                titleId = tid,
-                productId = pid,
-                name = meta?.first ?: tid,
-                imageUrl = meta?.second.orEmpty(),
+                titleId = e.titleId,
+                productId = e.productId,
+                name = meta?.title ?: e.titleId,
+                imageUrl = meta?.imageUrl.orEmpty(),
                 isRecent = false,
             )
         }.sortedBy { it.name.lowercase() }
@@ -89,26 +109,64 @@ class XCloudApiClient {
         recentTitles + otherTitles
     }
 
-    private fun extractTitlePairs(raw: JSONObject?, isRecent: Boolean): List<Pair<String, String>> {
+    private data class RawTitleEntry(
+        val titleId: String,
+        val productId: String,
+        val hasEntitlement: Boolean?,
+    )
+
+    private data class ProductMeta(
+        val title: String,
+        val imageUrl: String,
+        val isByogOnly: Boolean,
+    )
+
+    private fun extractTitleEntries(raw: JSONObject?): List<RawTitleEntry> {
         val arr = raw?.optJSONArray("results") ?: return emptyList()
-        val out = mutableListOf<Pair<String, String>>()
+        val out = mutableListOf<RawTitleEntry>()
         for (i in 0 until arr.length()) {
             val item = arr.getJSONObject(i)
             val titleId = item.optString("titleId", "")
-            val productId = item.optJSONObject("details")?.optString("productId", "").orEmpty()
+            val details = item.optJSONObject("details")
+            val productId = details?.optString("productId", "").orEmpty()
+            val hasEntitlement = when {
+                details != null && details.has("hasEntitlement") -> details.optBoolean("hasEntitlement")
+                item.has("hasEntitlement") -> item.optBoolean("hasEntitlement")
+                else -> null
+            }
             if (titleId.isNotBlank() && productId.isNotBlank()) {
-                out.add(titleId to productId)
+                out.add(RawTitleEntry(titleId, productId, hasEntitlement))
             }
         }
         return out
     }
 
+    private fun fetchGamePassCloudSiglIds(): Set<String> {
+        val url = "https://catalog.gamepass.com/sigls/v2?id=$GAMEPASS_CLOUD_SIGL_ID&market=US&language=en-US"
+        return runCatching {
+            val req = Request.Builder().url(url).get().build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use emptySet()
+                val arr = JSONArray(resp.body?.string().orEmpty())
+                val ids = HashSet<String>(arr.length())
+                for (i in 1 until arr.length()) {
+                    val id = arr.optJSONObject(i)?.optString("id", "").orEmpty()
+                    if (id.isNotBlank()) ids.add(id)
+                }
+                ids
+            }
+        }.getOrElse {
+            Log.w(TAG, "Failed fetching Game Pass Cloud SIGL: ${it.message}")
+            emptySet()
+        }
+    }
+
     /**
      * Uses Xbox Game Pass's lightweight `RemoteLowJade0` hydration endpoint (~20 KB per 50 titles)
-     * returning both `ProductTitle` and `Image_Tile` / `Image_Poster` CDN URLs.
+     * returning `ProductTitle`, `Image_Tile`/`Image_Poster` CDN URLs, and subscription `Programs`.
      */
-    private fun resolveProductMetaFast(productIds: List<String>): Map<String, Pair<String, String>> {
-        val meta = mutableMapOf<String, Pair<String, String>>()
+    private fun resolveProductMetaFast(productIds: List<String>): Map<String, ProductMeta> {
+        val meta = mutableMapOf<String, ProductMeta>()
         for (chunk in productIds.chunked(50)) {
             if (chunk.isEmpty()) continue
             val payload = JSONObject().put("Products", JSONArray(chunk))
@@ -133,7 +191,18 @@ class XCloudApiClient {
                                 rawUrl.startsWith("http") -> "$rawUrl?w=360&h=240&q=80&mode=crop"
                                 else -> ""
                             }
-                            meta[pid] = title to imgUrl
+                            val programsArr = p.optJSONObject("XCloudOfferings")
+                                ?.optJSONObject("XGPU")
+                                ?.optJSONArray("Programs")
+                            val programs = mutableSetOf<String>()
+                            if (programsArr != null) {
+                                for (j in 0 until programsArr.length()) {
+                                    programs.add(programsArr.optString(j, "").uppercase())
+                                }
+                            }
+                            val isByogOnly = programs.isNotEmpty() &&
+                                programs.all { it == "BYOG" }
+                            meta[pid] = ProductMeta(title = title, imageUrl = imgUrl, isByogOnly = isByogOnly)
                         }
                     }
                 }

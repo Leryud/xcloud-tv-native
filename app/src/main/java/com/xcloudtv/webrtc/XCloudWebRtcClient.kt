@@ -44,6 +44,7 @@ data class StreamStats(
     val bitrateMbps: Double = 0.0,
     val framesDropped: Long = 0L,
     val framesDecoded: Long = 0L,
+    val rollingDropPct: Double = 0.0,
     val decoderName: String = "",
     val lowLatencyActive: Boolean = false,
 )
@@ -65,8 +66,9 @@ class XCloudWebRtcClient(
     companion object {
         private const val TAG = "XCloudWebRTC"
         // Verified compiled into io.github.webrtc-sdk:android:150.7871.10 (libjingle_peerconnection_so.so)
+        // max_decode_queue_size:3 absorbs brief ~17ms 1080p frames while keeping jitter buffer ~2-3ms.
         private const val LOW_LATENCY_FIELD_TRIALS =
-            "WebRTC-ZeroPlayoutDelay/min_pacing:0ms,max_decode_queue_size:2/" +
+            "WebRTC-ZeroPlayoutDelay/min_pacing:0ms,max_decode_queue_size:3/" +
                 "WebRTC-ForcePlayoutDelay/min_ms:0,max_ms:0/" +
                 "WebRTC-Audio-MinimizeResamplingOnMobile/Enabled/"
 
@@ -99,9 +101,10 @@ class XCloudWebRtcClient(
     private val pendingLocalCandidates = java.util.concurrent.CopyOnWriteArrayList<IceCandidate>()
     private val closed = AtomicBoolean(false)
 
-    // Delta tracking for real-time per-second DT, jitter buffer, and bitrate
+    // Delta tracking for real-time per-window DT, jitter buffer, drops, and bitrate
     private var prevDecodeTimeSec = 0.0
     private var prevFramesDecoded = 0L
+    private var prevFramesDropped = 0L
     private var prevJitterBufDelaySec = 0.0
     private var prevJitterBufEmitted = 0L
     private var prevBytesReceived = 0L
@@ -361,6 +364,10 @@ class XCloudWebRtcClient(
 
         val now = System.currentTimeMillis()
         val deltaFrames = (framesDecoded - prevFramesDecoded).coerceAtLeast(0L)
+        val deltaDropped = (framesDropped - prevFramesDropped).coerceAtLeast(0L)
+        val deltaTotal = deltaFrames + deltaDropped
+        val rollingDropPct = if (deltaTotal > 0L) (deltaDropped * 100.0 / deltaTotal) else 0.0
+
         val deltaDecodeSec = (totalDecodeSec - prevDecodeTimeSec).coerceAtLeast(0.0)
         val dtMs = if (deltaFrames > 0) {
             (deltaDecodeSec / deltaFrames) * 1000.0
@@ -388,6 +395,7 @@ class XCloudWebRtcClient(
         }
 
         prevFramesDecoded = framesDecoded
+        prevFramesDropped = framesDropped
         prevDecodeTimeSec = totalDecodeSec
         prevJitterBufEmitted = jitterBufEmitted
         prevJitterBufDelaySec = jitterBufDelaySec
@@ -407,6 +415,7 @@ class XCloudWebRtcClient(
                 bitrateMbps = bitrateMbps,
                 framesDropped = framesDropped,
                 framesDecoded = framesDecoded,
+                rollingDropPct = rollingDropPct,
                 decoderName = codecLabel,
                 lowLatencyActive = LowLatencyVideoDecoder.lowLatencyInjected,
             ),

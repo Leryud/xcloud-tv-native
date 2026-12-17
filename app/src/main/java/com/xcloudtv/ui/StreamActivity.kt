@@ -292,8 +292,6 @@ class StreamActivity : AppCompatActivity() {
 
     private fun renderHud(s: StreamStats) {
         if (!hudVisible) return
-        val total = s.framesDecoded + s.framesDropped
-        val dropPct = if (total > 0) (s.framesDropped * 100.0 / total) else 0.0
         val llTag = if (s.lowLatencyActive) "LL:ON" else "LL:OFF"
         val decShort = s.decoderName.ifBlank { "hw" }.take(22)
         hudView.text = String.format(
@@ -308,7 +306,7 @@ class StreamActivity : AppCompatActivity() {
             s.fps,
             s.pingMs,
             s.bitrateMbps,
-            dropPct,
+            s.rollingDropPct,
         )
     }
 
