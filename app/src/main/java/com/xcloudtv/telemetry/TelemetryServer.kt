@@ -19,10 +19,12 @@ import java.util.concurrent.atomic.AtomicReference
  * `adb forward tcp:27191 tcp:27191`). Sleeps in ServerSocket.accept() at 0% CPU when idle.
  *
  * Endpoints:
- *   GET  /metrics  -> full live WebRTC video/audio/ICE, input TX, heap & thermal JSON snapshot
- *   POST /keyframe -> triggers an immediate videoKeyframeRequested on the control channel
- *   POST /hud/on   -> shows the on-screen HUD
- *   POST /hud/off  -> hides the on-screen HUD (direct HWC overlay)
+ *   GET  /metrics         -> full live WebRTC video/audio/ICE, input TX, heap & thermal JSON snapshot
+ *   POST /keyframe        -> triggers an immediate videoKeyframeRequested on the control channel
+ *   POST /hud/on          -> shows the on-screen HUD
+ *   POST /hud/off         -> hides the on-screen HUD (direct HWC overlay)
+ *   POST /audio/mac       -> switches audio output preference to Mac relay
+ *   POST /audio/projector -> switches audio output preference to Projector / TV HDMI
  */
 class TelemetryServer(
     private val context: Context,
@@ -30,6 +32,8 @@ class TelemetryServer(
     private val onRequestKeyframe: () -> Unit,
     private val onSetHudVisible: (Boolean) -> Unit,
     private val onForceStatsSample: ((() -> Unit) -> Unit)? = null,
+    private val onSetAudioRoute: ((String) -> Unit)? = null,
+    private val getAudioRoute: (() -> String)? = null,
 ) {
     companion object {
         private const val TAG = "XCloudTelemetry"
@@ -107,7 +111,15 @@ class TelemetryServer(
                     onSetHudVisible(false)
                     """{"ok":true,"hudVisible":false}"""
                 }
-                else -> """{"error":"unknown_endpoint","endpoints":["GET /metrics","POST /keyframe","POST /hud/on","POST /hud/off"]}"""
+                method == "POST" && path == "/audio/mac" -> {
+                    onSetAudioRoute?.invoke("mac")
+                    """{"ok":true,"audioRoute":"mac"}"""
+                }
+                method == "POST" && path == "/audio/projector" -> {
+                    onSetAudioRoute?.invoke("projector")
+                    """{"ok":true,"audioRoute":"projector"}"""
+                }
+                else -> """{"error":"unknown_endpoint","endpoints":["GET /metrics","POST /keyframe","POST /hud/on","POST /hud/off","POST /audio/mac","POST /audio/projector"]}"""
             }
 
             val bytes = body.toByteArray(Charsets.UTF_8)
@@ -143,6 +155,7 @@ class TelemetryServer(
             put("javaHeapMaxMb", "%.1f".format(javaMaxMb).toDouble())
             put("nativeHeapMb", "%.1f".format(nativeMb).toDouble())
             put("thermalStatus", thermal)
+            getAudioRoute?.let { put("audioRoute", it()) }
         })
         return base
     }

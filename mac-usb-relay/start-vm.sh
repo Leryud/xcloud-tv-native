@@ -20,11 +20,6 @@ try:
     lib = ctypes.CDLL(sys.argv[2])
 except OSError:
     sys.exit(0)
-ctx = ctypes.c_void_p()
-if lib.libusb_init(ctypes.byref(ctx)) != 0:
-    sys.exit(0)
-devs = ctypes.POINTER(ctypes.c_void_p)()
-cnt = lib.libusb_get_device_list(ctx, ctypes.byref(devs))
 class DevDesc(ctypes.Structure):
     _fields_ = [
         ("bLength", ctypes.c_uint8), ("bDescriptorType", ctypes.c_uint8),
@@ -35,6 +30,26 @@ class DevDesc(ctypes.Structure):
         ("iManufacturer", ctypes.c_uint8), ("iProduct", ctypes.c_uint8),
         ("iSerialNumber", ctypes.c_uint8), ("bNumConfigurations", ctypes.c_uint8),
     ]
+lib.libusb_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+lib.libusb_init.restype = ctypes.c_int
+lib.libusb_exit.argtypes = [ctypes.c_void_p]
+lib.libusb_get_device_list.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))]
+lib.libusb_get_device_list.restype = ctypes.c_ssize_t
+lib.libusb_free_device_list.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
+lib.libusb_get_device_descriptor.argtypes = [ctypes.c_void_p, ctypes.POINTER(DevDesc)]
+lib.libusb_get_device_descriptor.restype = ctypes.c_int
+lib.libusb_open.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+lib.libusb_open.restype = ctypes.c_int
+lib.libusb_close.argtypes = [ctypes.c_void_p]
+lib.libusb_get_configuration.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+lib.libusb_get_configuration.restype = ctypes.c_int
+lib.libusb_set_configuration.argtypes = [ctypes.c_void_p, ctypes.c_int]
+lib.libusb_set_configuration.restype = ctypes.c_int
+ctx = ctypes.c_void_p()
+if lib.libusb_init(ctypes.byref(ctx)) != 0:
+    sys.exit(0)
+devs = ctypes.POINTER(ctypes.c_void_p)()
+cnt = lib.libusb_get_device_list(ctx, ctypes.byref(devs))
 for i in range(max(0, cnt)):
     desc = DevDesc()
     if lib.libusb_get_device_descriptor(devs[i], ctypes.byref(desc)) == 0 and desc.idVendor == vid:

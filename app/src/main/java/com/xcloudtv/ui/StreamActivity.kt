@@ -22,6 +22,8 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import com.xcloudtv.api.XCloudApiClient
+import com.xcloudtv.audio.AudioRoute
+import com.xcloudtv.audio.AudioRouteController
 import com.xcloudtv.auth.AuthRepository
 import com.xcloudtv.input.GamepadInputHandler
 import com.xcloudtv.telemetry.TelemetryServer
@@ -71,7 +73,9 @@ class StreamActivity : AppCompatActivity() {
     private lateinit var menuOverlay: LinearLayout
     private lateinit var menuStatsView: TextView
     private lateinit var hudToggleBtn: Button
+    private lateinit var audioRouteBtn: Button
     private lateinit var inputHandler: GamepadInputHandler
+    private lateinit var audioRouteController: AudioRouteController
 
     private var webrtcClient: XCloudWebRtcClient? = null
     private var telemetryServer: TelemetryServer? = null
@@ -79,6 +83,7 @@ class StreamActivity : AppCompatActivity() {
     private var gsToken = ""
     private var sessionPath: String? = null
     private var hudVisible = true
+    private var audioRoute = AudioRoute.PROJECTOR
     private var exiting = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -97,8 +102,11 @@ class StreamActivity : AppCompatActivity() {
         inputHandler = GamepadInputHandler(stickDeadzone = 0.06f) {
             runOnUiThread { if (!exiting) toggleMenuOverlay() }
         }
+        audioRouteController = AudioRouteController(this)
+        audioRoute = audioRouteController.getSavedRoute()
 
         buildUi(titleName)
+        scope.launch { audioRouteController.syncSavedRoute() }
 
         val telemetry = TelemetryServer(
             context = this,
@@ -111,6 +119,11 @@ class StreamActivity : AppCompatActivity() {
                 }
             },
             onForceStatsSample = { done -> webrtcClient?.sampleStatsNow(done) },
+            onSetAudioRoute = { routeId ->
+                val target = AudioRoute.fromId(routeId)
+                scope.launch { applyAudioRoute(target, closeMenu = false) }
+            },
+            getAudioRoute = { audioRoute.id },
         )
         telemetry.start()
         telemetryServer = telemetry
@@ -413,6 +426,10 @@ class StreamActivity : AppCompatActivity() {
             toggleMenuOverlay()
         }
         menuOverlay.addView(hudToggleBtn)
+        audioRouteBtn = makeMenuButton(audioMenuLabel(audioRoute)) {
+            scope.launch { applyAudioRoute(audioRoute.toggled(), closeMenu = false) }
+        }
+        menuOverlay.addView(audioRouteBtn)
         menuOverlay.addView(makeMenuButton("Request Keyframe") {
             webrtcClient?.requestKeyframe()
             toggleMenuOverlay()
@@ -423,6 +440,23 @@ class StreamActivity : AppCompatActivity() {
 
         root.addView(menuOverlay)
         setContentView(root)
+    }
+
+    private fun audioMenuLabel(route: AudioRoute): String =
+        if (route == AudioRoute.MAC) {
+            "Audio: Mac  (Switch to Projector)"
+        } else {
+            "Audio: Projector  (Switch to Mac)"
+        }
+
+    private suspend fun applyAudioRoute(target: AudioRoute, closeMenu: Boolean) {
+        audioRoute = target
+        audioRouteBtn.text = audioMenuLabel(target)
+        val result = audioRouteController.setAndApplyRoute(target)
+        menuStatsView.text = result.detail
+        if (closeMenu && menuOverlay.visibility == View.VISIBLE) {
+            toggleMenuOverlay()
+        }
     }
 
     private fun toggleMenuOverlay() {

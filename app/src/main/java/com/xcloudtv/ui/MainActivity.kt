@@ -24,6 +24,8 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.xcloudtv.api.CloudTitle
 import com.xcloudtv.api.XCloudApiClient
+import com.xcloudtv.audio.AudioRoute
+import com.xcloudtv.audio.AudioRouteController
 import com.xcloudtv.auth.AuthRepository
 import com.xcloudtv.auth.XCloudSessionAuth
 import kotlinx.coroutines.CoroutineScope
@@ -43,6 +45,7 @@ class MainActivity : AppCompatActivity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var authRepo: AuthRepository
     private lateinit var favoritesStore: FavoritesStore
+    private lateinit var audioRouteController: AudioRouteController
     private val api = XCloudApiClient()
 
     private var sessionAuth: XCloudSessionAuth? = null
@@ -51,10 +54,12 @@ class MainActivity : AppCompatActivity() {
     private var filterMode: LibraryFilterMode = LibraryFilterMode.ALL
     private var searchQuery: String = ""
     private var use1080p: Boolean = true // Default 1080p60 @ 12 Mbps; toggleable to 720p60 @ 8 Mbps
+    private var audioRoute: AudioRoute = AudioRoute.PROJECTOR
     private var authJob: Job? = null
 
     private lateinit var rootLayout: LinearLayout
     private lateinit var headerStatus: TextView
+    private lateinit var audioToggleBtn: Button
     private lateinit var resToggleBtn: Button
     private lateinit var regionToggleBtn: Button
     private lateinit var signOutBtn: Button
@@ -77,9 +82,21 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         authRepo = AuthRepository(this)
         favoritesStore = FavoritesStore(this)
+        audioRouteController = AudioRouteController(this)
         favoriteIds = favoritesStore.getAll()
+        audioRoute = audioRouteController.getSavedRoute()
         buildUi()
+        scope.launch { audioRouteController.syncSavedRoute() }
         startAuthFlow()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val saved = audioRouteController.getSavedRoute()
+        if (saved != audioRoute) {
+            audioRoute = saved
+            updateAudioButtonLabel()
+        }
     }
 
     override fun onDestroy() {
@@ -125,6 +142,11 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         topBar.addView(headerStatus)
+
+        audioToggleBtn = makeTopButton(audioButtonLabel(audioRoute)) {
+            toggleAudioRoute()
+        }
+        topBar.addView(audioToggleBtn)
 
         resToggleBtn = makeTopButton("1080p • 12M") {
             use1080p = !use1080p
@@ -348,6 +370,25 @@ class MainActivity : AppCompatActivity() {
     private fun toggleFavorite(title: CloudTitle) {
         favoriteIds = favoritesStore.toggle(title.productId)
         applyLibraryFilter(keepFocus = false)
+    }
+
+    private fun audioButtonLabel(route: AudioRoute): String =
+        if (route == AudioRoute.MAC) "Audio: Mac" else "Audio: Projector"
+
+    private fun updateAudioButtonLabel() {
+        if (::audioToggleBtn.isInitialized) {
+            audioToggleBtn.text = audioButtonLabel(audioRoute)
+        }
+    }
+
+    private fun toggleAudioRoute() {
+        val target = audioRoute.toggled()
+        audioRoute = target
+        updateAudioButtonLabel()
+        scope.launch {
+            val result = audioRouteController.setAndApplyRoute(target)
+            headerStatus.text = "  •  ${result.detail}"
+        }
     }
 
     private fun cycleRegion() {

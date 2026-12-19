@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""
+Companion Mac daemon for xcloud-tv-native:
+  1. Dynamic Audio Output Router (Projector <-> Mac):
+     Listens on 127.0.0.1:27192 (tunneled from Android TV via `adb reverse tcp:27192 tcp:27192`)
+     and receives `SET mac` / `SET projector` / `STATUS` commands directly from the Android TV APK.
+     - `mac`: starts low-latency Opus scrcpy audio stream (mutes TV/projector, plays on Mac).
+     - `projector`: stops scrcpy so Android TV immediately restores HDMI/projector audio.
+  2. macOS Xbox USB Hotplug Pre-Configurator:
+     Watches for newly plugged Microsoft Xbox USB devices (vendor 0x045e) and immediately sets
+     bConfigurationValue=1 before QEMU's 1s usb-host auto-attach timer claims them, so unplugging
+     and re-plugging a Model 1697 controller works without restarting the VM.
+"""
+
+import ctypes
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+TV_ADDR = os.environ.get("TV_ADDR", "").strip()
+CONTROL_PORT = int(os.environ.get("AUDIO_CONTROL_PORT", "27192"))
+SCRCPY_PORT = int(os.environ.get("AUDIO_SCRCPY_PORT", "27184"))
+AUDIO_BUFFER = os.environ.get("AUDIO_BUFFER", "120")
+AUDIO_CODEC = os.environ.get("AUDIO_CODEC", "opus")
+AUDIO_BITRATE = os.environ.get("AUDIO_BITRATE", "128K")
+USB_VENDOR = int(os.environ.get("USB_VENDOR", "0x045e"), 0)
+STATE_FILE = Path(os.environ.get("AUDIO_STATE_FILE", str(Path(__file__).resolve().parent / ".audio-route")))
+ADB_VENDOR_KEYS = os.environ.get("ADB_VENDOR_KEYS", "")
+
+
+def log(msg: str) -> None:
+    ts = time.strftime("%H:%M:%S")
+    print(f"[{ts}] [audio-router] {msg}", flush=True)
+
+
+def adb_env() -> dict[str, str]:
+    env = os.environ.copy()
+    if ADB_VENDOR_KEYS:
+        env["ADB_VENDOR_KEYS"] = ADB_VENDOR_KEYS
+    return env
+
+
+def run_adb(args: list[str], timeout: float = 5.0) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["adb", *args],
+        env=adb_env(),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+class AudioRouter:
+    def __init__(self, tv_addr: str) -> None:
+        self.tv_addr = tv_addr
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.scrcpy_proc: subprocess.Popen[bytes] | None = None
+        self.route: str = self._load_saved_route()
+        self.tv_online: bool = False
+
+    def _load_saved_route(self) -> str:
+        default_route = os.environ.get("DEFAULT_AUDIO_ROUTE", "projector").strip().lower()
+        if STATE_FILE.exists():
+            saved = STATE_FILE.read_text(encoding="utf-8").strip().lower()
+            if saved in ("mac", "projector"):
+                return saved
+        return default_route if default_route in ("mac", "projector") else "projector"
+
+    def _save_route(self, route: str) -> None:
+        try:
+            STATE_FILE.write_text(f"{route}\n", encoding="utf-8")
+        except OSError as exc:
+            log(f"Warning: could not persist state file: {exc}")
+
+    def set_route(self, new_route: str) -> str:
+        route = new_route.strip().lower()
+        if route not in ("mac", "projector"):
+            return f"ERR invalid_route {route}"
+        with self.lock:
+            changed = route != self.route
+            self.route = route
+            self._save_route(route)
+            if changed:
+                log(f"Route changed -> {route.upper()}")
+            if route == "projector":
+                self._stop_scrcpy_locked()
+            elif route == "mac" and self.tv_online:
+                self._ensure_scrcpy_running_locked()
+        return f"OK {route}"
+
+    def status_line(self) -> str:
+        with self.lock:
+            running = self.scrcpy_proc is not None and self.scrcpy_proc.poll() is None
+            return f"OK {self.route} streaming={int(running)} tv_online={int(self.tv_online)}"
+
+    def _ensure_scrcpy_running_locked(self) -> None:
+        if self.scrcpy_proc is not None and self.scrcpy_proc.poll() is None:
+            return
+        cmd = [
+            "scrcpy",
+            "--no-video",
+            "--no-window",
+            f"--audio-codec={AUDIO_CODEC}",
+            f"--audio-bit-rate={AUDIO_BITRATE}",
+            f"--audio-buffer={AUDIO_BUFFER}",
+            "--audio-output-buffer=10",
+            f"--port={SCRCPY_PORT}",
+            "--force-adb-forward",
+            "-s",
+            self.tv_addr,
+        ]
+        log(f"Starting Mac audio stream ({AUDIO_CODEC} {AUDIO_BITRATE}, buffer={AUDIO_BUFFER}ms)")
+        self.scrcpy_proc = subprocess.Popen(
+            cmd,
+            env=adb_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+
+    def _stop_scrcpy_locked(self) -> None:
+        proc = self.scrcpy_proc
+        self.scrcpy_proc = None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            log("Stopping Mac audio stream (restoring TV/projector HDMI audio)")
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+        if proc.stderr:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+
+    def adb_supervisor_loop(self) -> None:
+        reverse_ok = False
+        while not self.stop_event.is_set():
+            try:
+                res = run_adb(["-s", self.tv_addr, "get-state"], timeout=3.0)
+                online = res.returncode == 0 and res.stdout.strip() == "device"
+                if not online:
+                    run_adb(["connect", self.tv_addr], timeout=4.0)
+                    res = run_adb(["-s", self.tv_addr, "get-state"], timeout=3.0)
+                    online = res.returncode == 0 and res.stdout.strip() == "device"
+            except Exception:
+                online = False
+
+            if online:
+                if not self.tv_online:
+                    log(f"TV stick online ({self.tv_addr})")
+                    reverse_ok = False
+                if not reverse_ok:
+                    try:
+                        rev = run_adb(
+                            ["-s", self.tv_addr, "reverse", f"tcp:{CONTROL_PORT}", f"tcp:{CONTROL_PORT}"],
+                            timeout=4.0,
+                        )
+                        if rev.returncode == 0:
+                            reverse_ok = True
+                            log(f"ADB reverse active: tcp:{CONTROL_PORT} -> 127.0.0.1:{CONTROL_PORT}")
+                    except Exception as exc:
+                        log(f"ADB reverse failed: {exc}")
+                with self.lock:
+                    self.tv_online = True
+                    if self.route == "mac":
+                        if self.scrcpy_proc is not None and self.scrcpy_proc.poll() is not None:
+                            log("scrcpy audio exited while route=mac; restarting...")
+                            self.scrcpy_proc = None
+                        self._ensure_scrcpy_running_locked()
+                    else:
+                        if self.scrcpy_proc is not None:
+                            self._stop_scrcpy_locked()
+                self.stop_event.wait(3.0)
+            else:
+                if self.tv_online:
+                    log(f"TV stick offline ({self.tv_addr}); waiting for reconnect...")
+                reverse_ok = False
+                with self.lock:
+                    self.tv_online = False
+                    if self.scrcpy_proc is not None and self.scrcpy_proc.poll() is not None:
+                        self.scrcpy_proc = None
+                self.stop_event.wait(4.0)
+
+    def handle_client(self, conn: socket.socket) -> None:
+        try:
+            conn.settimeout(2.0)
+            data = conn.recv(256).decode("utf-8", errors="ignore").strip()
+            if not data:
+                return
+            line = data.splitlines()[0].strip()
+            parts = line.split()
+            cmd = parts[0].upper() if parts else ""
+            if cmd == "SET" and len(parts) >= 2:
+                reply = self.set_route(parts[1])
+            elif cmd in ("MAC", "PROJECTOR"):
+                reply = self.set_route(cmd)
+            elif cmd == "STATUS":
+                reply = self.status_line()
+            else:
+                reply = "ERR unknown_cmd"
+            conn.sendall((reply + "\n").encode("utf-8"))
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def serve_control_socket(self) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", CONTROL_PORT))
+        srv.listen(8)
+        srv.settimeout(1.0)
+        log(f"Listening for APK audio route toggles on 127.0.0.1:{CONTROL_PORT} (initial={self.route})")
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=self.handle_client, args=(conn,), daemon=True).start()
+        finally:
+            srv.close()
+
+    def shutdown(self) -> None:
+        self.stop_event.set()
+        with self.lock:
+            self._stop_scrcpy_locked()
+
+
+def usb_hotplug_preconfig_loop(stop_event: threading.Event, vendor_id: int) -> None:
+    """
+    Watches for newly attached vendor-specific Xbox USB devices (0x045e) on macOS and sets
+    bConfigurationValue=1 immediately so QEMU's usb-host hotplug succeeds without -EPIPE.
+    Only opens newly-seen (bus, address) tuples so already-claimed QEMU devices are untouched.
+    """
+    if sys.platform != "darwin":
+        return
+    lib_path = None
+    for candidate in ("/opt/homebrew/lib/libusb-1.0.dylib", "/usr/local/lib/libusb-1.0.dylib"):
+        if os.path.exists(candidate):
+            lib_path = candidate
+            break
+    if not lib_path:
+        return
+
+    try:
+        lib = ctypes.CDLL(lib_path)
+    except OSError:
+        return
+
+    class DevDesc(ctypes.Structure):
+        _fields_ = [
+            ("bLength", ctypes.c_uint8),
+            ("bDescriptorType", ctypes.c_uint8),
+            ("bcdUSB", ctypes.c_uint16),
+            ("bDeviceClass", ctypes.c_uint8),
+            ("bDeviceSubClass", ctypes.c_uint8),
+            ("bDeviceProtocol", ctypes.c_uint8),
+            ("bMaxPacketSize0", ctypes.c_uint8),
+            ("idVendor", ctypes.c_uint16),
+            ("idProduct", ctypes.c_uint16),
+            ("bcdDevice", ctypes.c_uint16),
+            ("iManufacturer", ctypes.c_uint8),
+            ("iProduct", ctypes.c_uint8),
+            ("iSerialNumber", ctypes.c_uint8),
+            ("bNumConfigurations", ctypes.c_uint8),
+        ]
+
+    lib.libusb_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    lib.libusb_init.restype = ctypes.c_int
+    lib.libusb_exit.argtypes = [ctypes.c_void_p]
+    lib.libusb_exit.restype = None
+    lib.libusb_get_device_list.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))]
+    lib.libusb_get_device_list.restype = ctypes.c_ssize_t
+    lib.libusb_free_device_list.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
+    lib.libusb_free_device_list.restype = None
+    lib.libusb_get_device_descriptor.argtypes = [ctypes.c_void_p, ctypes.POINTER(DevDesc)]
+    lib.libusb_get_device_descriptor.restype = ctypes.c_int
+    lib.libusb_get_bus_number.argtypes = [ctypes.c_void_p]
+    lib.libusb_get_bus_number.restype = ctypes.c_uint8
+    lib.libusb_get_device_address.argtypes = [ctypes.c_void_p]
+    lib.libusb_get_device_address.restype = ctypes.c_uint8
+    lib.libusb_open.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.libusb_open.restype = ctypes.c_int
+    lib.libusb_close.argtypes = [ctypes.c_void_p]
+    lib.libusb_close.restype = None
+    lib.libusb_get_configuration.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    lib.libusb_get_configuration.restype = ctypes.c_int
+    lib.libusb_set_configuration.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.libusb_set_configuration.restype = ctypes.c_int
+
+    ctx = ctypes.c_void_p()
+    if lib.libusb_init(ctypes.byref(ctx)) != 0:
+        return
+
+    log(f"macOS Xbox USB hotplug pre-configurator active for vendor 0x{vendor_id:04x}")
+    seen: set[tuple[int, int]] = set()
+    try:
+        while not stop_event.is_set():
+            devs = ctypes.POINTER(ctypes.c_void_p)()
+            cnt = lib.libusb_get_device_list(ctx, ctypes.byref(devs))
+            current: set[tuple[int, int]] = set()
+            for i in range(max(0, cnt)):
+                dev = devs[i]
+                desc = DevDesc()
+                if lib.libusb_get_device_descriptor(dev, ctypes.byref(desc)) == 0 and desc.idVendor == vendor_id:
+                    key = (int(lib.libusb_get_bus_number(dev)), int(lib.libusb_get_device_address(dev)))
+                    current.add(key)
+                    if key not in seen:
+                        h = ctypes.c_void_p()
+                        rc = lib.libusb_open(dev, ctypes.byref(h))
+                        if rc == 0:
+                            cfg = ctypes.c_int(0)
+                            if lib.libusb_get_configuration(h, ctypes.byref(cfg)) == 0 and cfg.value == 0:
+                                set_rc = lib.libusb_set_configuration(h, 1)
+                                log(
+                                    f"Hotplug 0x{desc.idVendor:04x}:0x{desc.idProduct:04x} "
+                                    f"(bus {key[0]} addr {key[1]}): set_configuration(1) -> rc={set_rc}"
+                                )
+                            else:
+                                log(
+                                    f"Hotplug 0x{desc.idVendor:04x}:0x{desc.idProduct:04x} "
+                                    f"(bus {key[0]} addr {key[1]}): already cfg={cfg.value}"
+                                )
+                            lib.libusb_close(h)
+                            seen.add(key)
+            if cnt >= 0:
+                lib.libusb_free_device_list(devs, 1)
+            # Prune disconnected devices so re-plugging triggers cfg=1 again
+            seen.intersection_update(current)
+            stop_event.wait(0.15)
+    finally:
+        lib.libusb_exit(ctx)
+
+
+def main() -> None:
+    if not TV_ADDR:
+        print("Error: Set TV_ADDR=<android-tv-ip>:5555", file=sys.stderr)
+        sys.exit(1)
+
+    router = AudioRouter(TV_ADDR)
+
+    def handle_sig(_signum: int, _frame: object) -> None:
+        log("Shutting down...")
+        router.shutdown()
+
+    signal.signal(signal.SIGINT, handle_sig)
+    signal.signal(signal.SIGTERM, handle_sig)
+
+    threading.Thread(target=router.adb_supervisor_loop, name="adb-supervisor", daemon=True).start()
+    threading.Thread(
+        target=usb_hotplug_preconfig_loop,
+        args=(router.stop_event, USB_VENDOR),
+        name="usb-hotplug",
+        daemon=True,
+    ).start()
+
+    router.serve_control_socket()
+
+
+if __name__ == "__main__":
+    main()
