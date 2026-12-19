@@ -60,8 +60,8 @@ adb shell am start -n com.xcloudtv/.ui.MainActivity
 
 ### Controls
 
-- **Top bar**: Toggle **`Audio: Projector`** / **`Audio: Mac`** (switches live between TV/projector HDMI and Mac Opus audio via `audio-router.py`), cycle quality presets (**`1080p Fast • 12M`** default for sub-frame `6.4 ms` DT, **`1080p Crisp • 15M`**, **`1080p HQ • 20M`**, **`1440p Max • 25M`**, **`720p Ultra • 8M`**), cycle xCloud **Region**, or **Sign Out**.
-- **In-stream menu**: Press **`View + Menu`** (`Select + Start`) together — or **Back** on the TV remote — to open Xbox Guide, toggle the Stats HUD, switch **Audio Output (Projector ↔ Mac)** live mid-game, request a keyframe, or exit the stream cleanly.
+- **Top bar**: Toggle **`Co-op 2P`** / **`1P`** (local co-op Player 2 support), **`Audio: Projector`** / **`Audio: Mac`** (switches live between TV/projector HDMI and Mac Opus audio via `audio-router.py`), cycle quality presets (**`1080p Fast • 12M`** default for sub-frame `6.4 ms` DT, **`1080p Crisp • 15M`**, **`1080p HQ • 20M`**, **`1440p Max • 25M`**, **`720p Ultra • 8M`**), cycle xCloud **Region**, or **Sign Out**.
+- **In-stream menu**: Press **`View + Menu`** (`Select + Start`) together — or **Back** on the TV remote — to open Xbox Guide, toggle the Stats HUD, switch **Audio Output (Projector ↔ Mac)** or **Local Co-op (1P ↔ 2P)** live mid-game, request a keyframe, or exit the stream cleanly.
 
 ## Quick Start: Optional Mac M1 Xbox USB Relay
 
@@ -84,7 +84,8 @@ TV_ADDR=<tv-ip>:5555 ./provision-vm.sh      # Installs xpad/xone + builds latest
 > On macOS, set **System Settings → Privacy & Security → Allow accessories to connect → Always** so your Xbox USB device enumerates even when the Mac screen is locked.
 
 Optional companion helpers in `mac-usb-relay/`:
-- `TV_ADDR=<tv-ip>:5555 ./audio-router.py` — background daemon that enables the in-app **Audio: Projector ↔ Mac** toggle over `adb reverse tcp:27192` and pre-configures hotplugged Xbox USB controllers (`bConfigurationValue=1`) so replugging works without restarting the VM.
+- `TV_ADDR=<tv-ip>:5555 ./audio-router.py` — background daemon that enables the in-app **Audio: Projector ↔ Mac** toggle over `adb reverse tcp:27192` and orchestrates zero-restart QEMU QMP USB hotplug (`device_del` → `cfg=1` → `device_add`).
+- `TV_ADDR=<tv-ip>:5555 ./mac-gamepad-relay.sh` — headless macOS HID gamepad relay (forwards Ekipad iPhone virtual controllers or Bluetooth pads on your Mac to Android TV as a 2nd UHID gamepad for **Local Co-op 2P**).
 - `TV_IP=<tv-ip> ./check-latency.sh` — measures VM→TV Wi-Fi RTT and real-time USB polling Hz/jitter.
 - `TV_ADDR=<tv-ip>:5555 ./tv-audio.sh` — standalone low-latency Opus audio stream from Android 11+ TV sticks directly to your Mac.
 - `TV_ADDR=<tv-ip>:5555 ./probe-metrics.sh` — queries the in-app `127.0.0.1:27191/metrics` telemetry endpoint and per-thread CPU stats over ADB.

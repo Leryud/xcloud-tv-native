@@ -100,4 +100,32 @@ class InputPacketSerializerTest {
         assertTrue(GamepadFrame(leftThumb = true).isActive())
         assertTrue(GamepadFrame(rightTrigger = 0.25f).isActive())
     }
+
+    @Test
+    fun multiGamepadPacketEncodesTwoPlayersForLocalCoop() {
+        val p1 = GamepadFrame(gamepadIndex = 0, a = true, leftThumbY = -1.0f)
+        val p2 = GamepadFrame(gamepadIndex = 1, x = true, rightTrigger = 1.0f)
+        val bytes = InputPacketSerializer.buildGamepadPacket(
+            sequence = 99,
+            timestampMs = 1500.0,
+            frames = listOf(p1, p2),
+        )
+        assertEquals(14 + 1 + 23 * 2, bytes.size) // 61 bytes
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(2.toByte(), buf.get(14)) // gamepadCount = 2
+
+        // Player 1 starts at offset 15
+        assertEquals(0.toByte(), buf.get(15))
+        assertEquals(InputPacketSerializer.BTN_A, buf.getShort(16).toInt() and 0xFFFF)
+        assertEquals(32767.toShort(), buf.getShort(20)) // -(-1.0)
+        assertEquals(1, buf.getInt(30)) // P1 PhysicalPhysicality LE
+        assertEquals(1, ByteBuffer.wrap(bytes, 34, 4).order(ByteOrder.BIG_ENDIAN).int) // P1 Virtual BE
+
+        // Player 2 starts at offset 38 (15 + 23)
+        assertEquals(1.toByte(), buf.get(38))
+        assertEquals(InputPacketSerializer.BTN_X, buf.getShort(39).toInt() and 0xFFFF)
+        assertEquals(65535, buf.getShort(51).toInt() and 0xFFFF) // P2 RT
+        assertEquals(1, buf.getInt(53)) // P2 PhysicalPhysicality LE
+        assertEquals(1, ByteBuffer.wrap(bytes, 57, 4).order(ByteOrder.BIG_ENDIAN).int) // P2 Virtual BE
+    }
 }

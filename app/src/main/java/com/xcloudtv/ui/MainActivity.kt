@@ -79,11 +79,13 @@ class MainActivity : AppCompatActivity() {
     private var filterMode: LibraryFilterMode = LibraryFilterMode.ALL
     private var searchQuery: String = ""
     private var qualityPreset: StreamQualityPreset = StreamQualityPreset.P1080_FAST
+    private var localCoopEnabled: Boolean = false
     private var audioRoute: AudioRoute = AudioRoute.PROJECTOR
     private var authJob: Job? = null
 
     private lateinit var rootLayout: LinearLayout
     private lateinit var headerStatus: TextView
+    private lateinit var coopToggleBtn: Button
     private lateinit var audioToggleBtn: Button
     private lateinit var resToggleBtn: Button
     private lateinit var regionToggleBtn: Button
@@ -110,9 +112,9 @@ class MainActivity : AppCompatActivity() {
         audioRouteController = AudioRouteController(this)
         favoriteIds = favoritesStore.getAll()
         audioRoute = audioRouteController.getSavedRoute()
-        qualityPreset = StreamQualityPreset.fromId(
-            getSharedPreferences("xcloud_tv_prefs", MODE_PRIVATE).getString("quality_preset", null),
-        )
+        val prefs = getSharedPreferences("xcloud_tv_prefs", MODE_PRIVATE)
+        qualityPreset = StreamQualityPreset.fromId(prefs.getString("quality_preset", null))
+        localCoopEnabled = prefs.getBoolean("local_coop", false)
         buildUi()
         scope.launch { audioRouteController.syncSavedRoute() }
         startAuthFlow()
@@ -124,6 +126,13 @@ class MainActivity : AppCompatActivity() {
         if (saved != audioRoute) {
             audioRoute = saved
             updateAudioButtonLabel()
+        }
+        val savedCoop = getSharedPreferences("xcloud_tv_prefs", MODE_PRIVATE).getBoolean("local_coop", false)
+        if (savedCoop != localCoopEnabled) {
+            localCoopEnabled = savedCoop
+            if (::coopToggleBtn.isInitialized) {
+                coopToggleBtn.text = if (localCoopEnabled) "Co-op 2P" else "1P"
+            }
         }
     }
 
@@ -170,6 +179,21 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         topBar.addView(headerStatus)
+
+        coopToggleBtn = makeTopButton(if (localCoopEnabled) "Co-op 2P" else "1P") {
+            localCoopEnabled = !localCoopEnabled
+            coopToggleBtn.text = if (localCoopEnabled) "Co-op 2P" else "1P"
+            getSharedPreferences("xcloud_tv_prefs", MODE_PRIVATE)
+                .edit()
+                .putBoolean("local_coop", localCoopEnabled)
+                .apply()
+            headerStatus.text = if (localCoopEnabled) {
+                "  •  Local Co-op 2P enabled (Xbox = P1, 2nd pad/Ekipad = P2)"
+            } else {
+                "  •  Single-player 1P mode (all controllers map to P1)"
+            }
+        }
+        topBar.addView(coopToggleBtn)
 
         audioToggleBtn = makeTopButton(audioButtonLabel(audioRoute)) {
             toggleAudioRoute()
@@ -450,6 +474,7 @@ class MainActivity : AppCompatActivity() {
             putExtra(StreamActivity.EXTRA_HEIGHT, qualityPreset.height)
             putExtra(StreamActivity.EXTRA_BITRATE_KBPS, qualityPreset.bitrateKbps)
             putExtra(StreamActivity.EXTRA_PREFER_HIGH_PROFILE, qualityPreset.preferHighProfile)
+            putExtra(StreamActivity.EXTRA_LOCAL_COOP, localCoopEnabled)
         }
         startActivity(intent)
     }

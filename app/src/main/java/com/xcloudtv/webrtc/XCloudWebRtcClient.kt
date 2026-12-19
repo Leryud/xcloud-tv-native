@@ -236,6 +236,10 @@ class XCloudWebRtcClient(
         channels?.sendXboxGuideTap()
     }
 
+    fun setLocalCoopEnabled(enabled: Boolean) {
+        channels?.setLocalCoopEnabled(enabled)
+    }
+
     fun sampleStatsNow(onComplete: (() -> Unit)? = null) {
         val pc = peerConnection
         if (pc == null || closed.get()) {
@@ -571,6 +575,8 @@ class XCloudWebRtcClient(
                         put("packetsSent", inputM?.packetsSent ?: 0L)
                         put("rumblePacketsReceived", inputM?.rumblePacketsReceived ?: 0L)
                         put("lastDispatchUs", inputM?.lastDispatchUs ?: 0L)
+                        put("localCoop", inputHandler.isLocalCoopEnabled())
+                        put("activeGamepads", channels?.getActiveSlotCount() ?: 1)
                     })
                 },
             )

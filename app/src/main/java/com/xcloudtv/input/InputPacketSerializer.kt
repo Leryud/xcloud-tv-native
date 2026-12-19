@@ -99,29 +99,44 @@ object InputPacketSerializer {
         sequence: Int,
         timestampMs: Double,
         frame: GamepadFrame,
+    ): ByteArray = buildGamepadPacket(sequence, timestampMs, listOf(frame))
+
+    /**
+     * Multi-gamepad binary input packet (14B header + 1B count + 23B * N gamepad frames).
+     * Used for both 1P (38 bytes) and Local Co-op 2P+ (61+ bytes).
+     */
+    fun buildGamepadPacket(
+        sequence: Int,
+        timestampMs: Double,
+        frames: List<GamepadFrame>,
     ): ByteArray {
-        val buf = ByteBuffer.allocate(14 + 1 + 23).order(ByteOrder.LITTLE_ENDIAN)
+        val count = frames.size.coerceIn(1, 4)
+        val buf = ByteBuffer.allocate(14 + 1 + 23 * count).order(ByteOrder.LITTLE_ENDIAN)
         // 14-byte header
         buf.putShort(REPORT_GAMEPAD.toShort())
         buf.putInt(sequence)
         buf.putDouble(timestampMs)
 
         // 1-byte gamepad frame count
-        buf.put(1.toByte())
+        buf.put(count.toByte())
 
-        // 23-byte gamepad frame
-        buf.put(frame.gamepadIndex.toByte())
-        buf.putShort(encodeButtons(frame).toShort())
-        buf.putShort(normalizeAxis(frame.leftThumbX))
-        buf.putShort(normalizeAxis(-frame.leftThumbY))
-        buf.putShort(normalizeAxis(frame.rightThumbX))
-        buf.putShort(normalizeAxis(-frame.rightThumbY))
-        buf.putShort(normalizeTrigger(frame.leftTrigger))
-        buf.putShort(normalizeTrigger(frame.rightTrigger))
-        buf.putInt(1) // PhysicalPhysicality (LE)
-        // VirtualPhysicality is written big-endian in xbox-xcloud-player (`setUint32(offset+18, 1, false)`)
-        buf.order(ByteOrder.BIG_ENDIAN)
-        buf.putInt(1)
+        // 23 bytes per gamepad frame
+        for (i in 0 until count) {
+            val frame = frames[i]
+            buf.order(ByteOrder.LITTLE_ENDIAN)
+            buf.put(frame.gamepadIndex.toByte())
+            buf.putShort(encodeButtons(frame).toShort())
+            buf.putShort(normalizeAxis(frame.leftThumbX))
+            buf.putShort(normalizeAxis(-frame.leftThumbY))
+            buf.putShort(normalizeAxis(frame.rightThumbX))
+            buf.putShort(normalizeAxis(-frame.rightThumbY))
+            buf.putShort(normalizeTrigger(frame.leftTrigger))
+            buf.putShort(normalizeTrigger(frame.rightTrigger))
+            buf.putInt(1) // PhysicalPhysicality (LE)
+            // VirtualPhysicality is written big-endian in xbox-xcloud-player (`setUint32(offset+18, 1, false)`)
+            buf.order(ByteOrder.BIG_ENDIAN)
+            buf.putInt(1)
+        }
         return buf.array()
     }
 

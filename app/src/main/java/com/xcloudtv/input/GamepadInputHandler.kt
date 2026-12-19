@@ -4,28 +4,74 @@ import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 /**
- * Translates Android KeyEvent & MotionEvent from the UHID Xbox controller into an atomic GamepadFrame.
- * Also detects the View + Menu (Select + Start) chord to open the native in-stream menu.
+ * Translates Android KeyEvent & MotionEvent from one or more UHID/Bluetooth/USB controllers
+ * into per-player atomic GamepadFrame slots (0 = Player 1, 1 = Player 2, up to 4 players).
+ *
+ * - In 1P mode (localCoopEnabled = false): all connected gamepads control Player 1 (slot 0).
+ * - In Local Co-op mode (localCoopEnabled = true): each distinct Android InputDevice.id
+ *   automatically binds to its own player slot (0, 1, 2, 3), allowing a second controller
+ *   (such as an iPhone via Ekipad Host + Mac UHID relay) to play as Player 2.
  */
 class GamepadInputHandler(
     private val stickDeadzone: Float = 0.06f,
+    localCoopEnabled: Boolean = false,
     private val onMenuChord: () -> Unit,
 ) {
-    private val stateRef = AtomicReference(GamepadFrame())
+    companion object {
+        const val MAX_PLAYERS = 4
+    }
+
+    private val slotStates = Array(MAX_PLAYERS) { idx ->
+        AtomicReference(GamepadFrame(gamepadIndex = idx))
+    }
+    private val deviceToSlot = ConcurrentHashMap<Int, Int>()
+    private val slotLock = Any()
+
+    @Volatile
+    private var coopEnabled: Boolean = localCoopEnabled
+
     @Volatile
     private var chordTriggered = false
-    @Volatile
-    private var onStateChanged: ((GamepadFrame, Boolean) -> Unit)? = null
 
-    fun setStateChangeListener(listener: ((frame: GamepadFrame, immediate: Boolean) -> Unit)?) {
+    @Volatile
+    private var onStateChanged: ((slot: Int, frame: GamepadFrame, immediate: Boolean) -> Unit)? = null
+
+    @Volatile
+    private var onPlayerJoined: ((slot: Int) -> Unit)? = null
+
+    fun setStateChangeListener(listener: ((slot: Int, frame: GamepadFrame, immediate: Boolean) -> Unit)?) {
         onStateChanged = listener
     }
 
-    fun snapshot(): GamepadFrame = stateRef.get()
+    fun setPlayerJoinedListener(listener: ((slot: Int) -> Unit)?) {
+        onPlayerJoined = listener
+    }
+
+    fun isLocalCoopEnabled(): Boolean = coopEnabled
+
+    fun setLocalCoopEnabled(enabled: Boolean) {
+        synchronized(slotLock) {
+            coopEnabled = enabled
+            deviceToSlot.clear()
+            for (i in 0 until MAX_PLAYERS) {
+                slotStates[i].set(GamepadFrame(gamepadIndex = i))
+            }
+        }
+    }
+
+    fun connectedSlotCount(): Int = if (!coopEnabled) 1 else maxOf(2, deviceToSlot.size.coerceAtMost(MAX_PLAYERS))
+
+    fun snapshot(slot: Int = 0): GamepadFrame = slotStates[slot.coerceIn(0, MAX_PLAYERS - 1)].get()
+
+    fun snapshots(count: Int): List<GamepadFrame> {
+        val n = count.coerceIn(1, MAX_PLAYERS)
+        return List(n) { idx -> slotStates[idx].get() }
+    }
 
     fun isGamepadSource(source: Int): Boolean {
         return (source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
@@ -57,17 +103,18 @@ class GamepadInputHandler(
             else -> return false
         }
 
-        val changed = updateState(mapper)
-        val current = stateRef.get()
+        val slot = resolveSlot(event.deviceId)
+        val changed = updateState(slot, mapper)
+        val current = slotStates[slot].get()
         if (changed) {
-            onStateChanged?.invoke(current, true)
+            onStateChanged?.invoke(slot, current, true)
         }
         if (current.view && current.menu) {
             if (!chordTriggered) {
                 chordTriggered = true
                 onMenuChord()
             }
-        } else {
+        } else if (slotStates.none { it.get().let { f -> f.view && f.menu } }) {
             chordTriggered = false
         }
         // Always consume recognized gamepad keycodes (including Android key repeats)
@@ -105,7 +152,8 @@ class GamepadInputHandler(
         val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
         val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
 
-        val changed = updateState { cur ->
+        val slot = resolveSlot(event.deviceId)
+        val changed = updateState(slot) { cur ->
             cur.copy(
                 leftThumbX = lx,
                 leftThumbY = ly,
@@ -120,21 +168,36 @@ class GamepadInputHandler(
             )
         }
         if (changed) {
-            onStateChanged?.invoke(stateRef.get(), false)
+            onStateChanged?.invoke(slot, slotStates[slot].get(), false)
         }
         return true
     }
 
     fun uptimeMs(): Double = SystemClock.elapsedRealtimeNanos() / 1_000_000.0
 
+    private fun resolveSlot(deviceId: Int): Int {
+        if (!coopEnabled) return 0
+        deviceToSlot[deviceId]?.let { return it }
+        synchronized(slotLock) {
+            deviceToSlot[deviceId]?.let { return it }
+            val nextSlot = (0 until MAX_PLAYERS).firstOrNull { it !in deviceToSlot.values } ?: 0
+            deviceToSlot[deviceId] = nextSlot
+            if (nextSlot > 0) {
+                onPlayerJoined?.invoke(nextSlot)
+            }
+            return nextSlot
+        }
+    }
+
     private fun applyDeadzone(v: Float): Float = if (abs(v) < stickDeadzone) 0f else v
 
-    private inline fun updateState(transform: (GamepadFrame) -> GamepadFrame): Boolean {
+    private inline fun updateState(slot: Int, transform: (GamepadFrame) -> GamepadFrame): Boolean {
+        val ref = slotStates[slot]
         while (true) {
-            val prev = stateRef.get()
-            val next = transform(prev)
+            val prev = ref.get()
+            val next = transform(prev).copy(gamepadIndex = slot)
             if (prev == next) return false
-            if (stateRef.compareAndSet(prev, next)) return true
+            if (ref.compareAndSet(prev, next)) return true
         }
     }
 }

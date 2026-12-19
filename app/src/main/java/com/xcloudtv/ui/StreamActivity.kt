@@ -58,6 +58,7 @@ class StreamActivity : AppCompatActivity() {
         const val EXTRA_HEIGHT = "height"
         const val EXTRA_BITRATE_KBPS = "bitrate_kbps"
         const val EXTRA_PREFER_HIGH_PROFILE = "prefer_high_profile"
+        const val EXTRA_LOCAL_COOP = "local_coop"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -75,6 +76,7 @@ class StreamActivity : AppCompatActivity() {
     private lateinit var menuStatsView: TextView
     private lateinit var hudToggleBtn: Button
     private lateinit var audioRouteBtn: Button
+    private lateinit var coopToggleBtn: Button
     private lateinit var inputHandler: GamepadInputHandler
     private lateinit var audioRouteController: AudioRouteController
 
@@ -84,6 +86,7 @@ class StreamActivity : AppCompatActivity() {
     private var gsToken = ""
     private var sessionPath: String? = null
     private var hudVisible = true
+    private var localCoopEnabled = false
     private var audioRoute = AudioRoute.PROJECTOR
     private var exiting = false
 
@@ -100,8 +103,12 @@ class StreamActivity : AppCompatActivity() {
         val height = intent.getIntExtra(EXTRA_HEIGHT, 1080)
         val bitrateKbps = intent.getIntExtra(EXTRA_BITRATE_KBPS, 12000)
         val preferHighProfile = intent.getBooleanExtra(EXTRA_PREFER_HIGH_PROFILE, false)
+        localCoopEnabled = intent.getBooleanExtra(EXTRA_LOCAL_COOP, false)
 
-        inputHandler = GamepadInputHandler(stickDeadzone = 0.06f) {
+        inputHandler = GamepadInputHandler(
+            stickDeadzone = 0.06f,
+            localCoopEnabled = localCoopEnabled,
+        ) {
             runOnUiThread { if (!exiting) toggleMenuOverlay() }
         }
         audioRouteController = AudioRouteController(this)
@@ -433,6 +440,21 @@ class StreamActivity : AppCompatActivity() {
             scope.launch { applyAudioRoute(audioRoute.toggled(), closeMenu = false) }
         }
         menuOverlay.addView(audioRouteBtn)
+        coopToggleBtn = makeMenuButton(coopMenuLabel(localCoopEnabled)) {
+            localCoopEnabled = !localCoopEnabled
+            coopToggleBtn.text = coopMenuLabel(localCoopEnabled)
+            getSharedPreferences("xcloud_tv_prefs", MODE_PRIVATE)
+                .edit()
+                .putBoolean("local_coop", localCoopEnabled)
+                .apply()
+            webrtcClient?.setLocalCoopEnabled(localCoopEnabled)
+            menuStatsView.text = if (localCoopEnabled) {
+                "Local Co-op 2P ON — press any button on each pad"
+            } else {
+                "Single-player 1P mode active"
+            }
+        }
+        menuOverlay.addView(coopToggleBtn)
         menuOverlay.addView(makeMenuButton("Request Keyframe") {
             webrtcClient?.requestKeyframe()
             toggleMenuOverlay()
@@ -444,6 +466,9 @@ class StreamActivity : AppCompatActivity() {
         root.addView(menuOverlay)
         setContentView(root)
     }
+
+    private fun coopMenuLabel(enabled: Boolean): String =
+        if (enabled) "Local Co-op: 2P ON  (Switch to 1P)" else "Local Co-op: 1P  (Enable 2P)"
 
     private fun audioMenuLabel(route: AudioRoute): String =
         if (route == AudioRoute.MAC) {
@@ -508,11 +533,16 @@ class StreamActivity : AppCompatActivity() {
     }
 
     private fun renderHud(s: StreamStats) {
-        val modeTag = when {
-            s.directSurface && s.lowLatencyActive -> "ZC+LL"
-            s.directSurface -> "ZC"
-            s.lowLatencyActive -> "LL:ON"
-            else -> "LL:OFF"
+        val modeTag = buildString {
+            append(
+                when {
+                    s.directSurface && s.lowLatencyActive -> "ZC+LL"
+                    s.directSurface -> "ZC"
+                    s.lowLatencyActive -> "LL:ON"
+                    else -> "LL:OFF"
+                },
+            )
+            if (localCoopEnabled) append("•2P")
         }
         val decShort = s.decoderName.ifBlank { "hw" }.take(22)
         val line = String.format(

@@ -61,18 +61,17 @@ class ControlAndMessageChannels(
     }
     private var keepaliveFuture: ScheduledFuture<*>? = null
     private val analogFlushScheduled = AtomicBoolean(false)
-    private val leftThumbReleaseScheduled = AtomicBoolean(false)
-    private val rightThumbReleaseScheduled = AtomicBoolean(false)
+    private val leftThumbReleaseScheduled = Array(GamepadInputHandler.MAX_PLAYERS) { AtomicBoolean(false) }
+    private val rightThumbReleaseScheduled = Array(GamepadInputHandler.MAX_PLAYERS) { AtomicBoolean(false) }
     @Volatile
     private var lastSendElapsedMs = 0L
+    private val leftThumbHoldUntilMs = LongArray(GamepadInputHandler.MAX_PLAYERS)
+    private val rightThumbHoldUntilMs = LongArray(GamepadInputHandler.MAX_PLAYERS)
+    private val lastSentLeftThumb = BooleanArray(GamepadInputHandler.MAX_PLAYERS)
+    private val lastSentRightThumb = BooleanArray(GamepadInputHandler.MAX_PLAYERS)
+    private val announcedSlots = BooleanArray(GamepadInputHandler.MAX_PLAYERS)
     @Volatile
-    private var leftThumbHoldUntilMs = 0L
-    @Volatile
-    private var rightThumbHoldUntilMs = 0L
-    @Volatile
-    private var lastSentLeftThumb = false
-    @Volatile
-    private var lastSentRightThumb = false
+    private var activeSlotCount = if (inputHandler.isLocalCoopEnabled()) 2 else 1
     @Volatile
     private var handshakeDone = false
     @Volatile
@@ -128,7 +127,9 @@ class ControlAndMessageChannels(
                 val vib = InputPacketSerializer.parseVibrationPacket(bytes)
                 if (vib != null) {
                     rumblePacketsReceived.incrementAndGet()
-                    rumbleController.handleVibration(vib)
+                    if (vib.gamepadIndex == 0) {
+                        rumbleController.handleVibration(vib)
+                    }
                 }
             }
         })
@@ -149,13 +150,35 @@ class ControlAndMessageChannels(
     fun sendXboxGuideTap() {
         if (!inputStarted) return
         scheduler.execute {
-            val base = inputHandler.snapshot()
-            transmitFrame(base.copy(nexus = true))
+            val frames = inputHandler.snapshots(activeSlotCount).toMutableList()
+            frames[0] = frames[0].copy(nexus = true)
+            transmitFrames(frames)
         }
         scheduler.schedule({
-            transmitFrame(inputHandler.snapshot().copy(nexus = false))
+            val frames = inputHandler.snapshots(activeSlotCount).toMutableList()
+            frames[0] = frames[0].copy(nexus = false)
+            transmitFrames(frames)
         }, 120L, TimeUnit.MILLISECONDS)
     }
+
+    /**
+     * Enables or disables Local Co-op (Player 2) live mid-game by announcing or removing
+     * gamepadIndex 1 on the xCloud `control` channel.
+     */
+    fun setLocalCoopEnabled(enabled: Boolean) {
+        inputHandler.setLocalCoopEnabled(enabled)
+        activeSlotCount = if (enabled) 2 else 1
+        if (handshakeDone) {
+            announceGamepad(1, added = enabled)
+            if (enabled) {
+                Log.i(TAG, "Local Co-op enabled live: announced Player 2 (gamepadIndex=1)")
+            } else {
+                Log.i(TAG, "Local Co-op disabled live: removed Player 2 (gamepadIndex=1)")
+            }
+        }
+    }
+
+    fun getActiveSlotCount(): Int = activeSlotCount
 
     fun getInputMetrics(): InputMetrics = InputMetrics(
         packetsSent = packetsSent.get(),
@@ -165,6 +188,7 @@ class ControlAndMessageChannels(
 
     fun close() {
         inputHandler.setStateChangeListener(null)
+        inputHandler.setPlayerJoinedListener(null)
         keepaliveFuture?.cancel(true)
         rumbleController.close()
         scheduler.shutdownNow()
@@ -208,16 +232,30 @@ class ControlAndMessageChannels(
                 put("accessKey", CONTROL_ACCESS_KEY)
             }.toString(),
         )
+        announceGamepad(0, added = true)
+        if (inputHandler.isLocalCoopEnabled()) {
+            activeSlotCount = 2
+            announceGamepad(1, added = true)
+            Log.i(TAG, "Local Co-op active on start: announced Player 1 & Player 2")
+        }
+        // Request a single initial keyframe on connect (avoiding periodic I-frame spikes every 5s)
+        requestKeyframe()
+    }
+
+    private fun announceGamepad(index: Int, added: Boolean) {
+        val dc = controlChannel ?: return
+        if (dc.state() != DataChannel.State.OPEN) return
+        if (index in announcedSlots.indices) {
+            announcedSlots[index] = added
+        }
         sendText(
             dc,
             JSONObject().apply {
                 put("message", "gamepadChanged")
-                put("gamepadIndex", 0)
-                put("wasAdded", true)
+                put("gamepadIndex", index)
+                put("wasAdded", added)
             }.toString(),
         )
-        // Request a single initial keyframe on connect (avoiding periodic I-frame spikes every 5s)
-        requestKeyframe()
     }
 
     private fun sendSystemConfig() {
@@ -294,84 +332,115 @@ class ControlAndMessageChannels(
         sendBinary(dc, metaBytes)
         Log.i(TAG, "Sent input ClientMetadata — event-driven gamepad dispatch active (0ms button / ${analogMinIntervalMs}ms analog)")
 
-        // 2. Event-driven immediate dispatch (0ms latency on button presses, 8ms coalesce on stick moves)
-        inputHandler.setStateChangeListener { frame, immediate ->
+        // 2. Dynamic extra-player announcements (e.g. Player 3 / Player 4 joining)
+        inputHandler.setPlayerJoinedListener { slot ->
+            if (slot in 1 until GamepadInputHandler.MAX_PLAYERS) {
+                if (slot + 1 > activeSlotCount) {
+                    activeSlotCount = slot + 1
+                }
+                if (!announcedSlots[slot]) {
+                    announceGamepad(slot, added = true)
+                    Log.i(TAG, "Player ${slot + 1} joined (gamepadIndex=$slot)")
+                }
+            }
+        }
+
+        // 3. Event-driven immediate dispatch (0ms latency on button presses, 8ms coalesce on stick moves)
+        inputHandler.setStateChangeListener { slot, frame, immediate ->
             val eventNano = System.nanoTime()
             if (immediate) {
-                scheduler.execute { transmitFrameWithThumbHold(frame, eventNano) }
+                scheduler.execute {
+                    val frames = inputHandler.snapshots(activeSlotCount).toMutableList()
+                    if (slot < frames.size) frames[slot] = frame
+                    transmitFramesWithThumbHold(frames, eventNano)
+                }
             } else {
                 val elapsed = SystemClock.elapsedRealtime() - lastSendElapsedMs
                 if (elapsed >= analogMinIntervalMs) {
-                    scheduler.execute { transmitFrameWithThumbHold(inputHandler.snapshot(), eventNano) }
+                    scheduler.execute {
+                        transmitFramesWithThumbHold(inputHandler.snapshots(activeSlotCount), eventNano)
+                    }
                 } else if (analogFlushScheduled.compareAndSet(false, true)) {
                     val delay = (analogMinIntervalMs - elapsed).coerceAtLeast(1L)
                     scheduler.schedule({
                         analogFlushScheduled.set(false)
-                        transmitFrameWithThumbHold(inputHandler.snapshot(), eventNano)
+                        transmitFramesWithThumbHold(inputHandler.snapshots(activeSlotCount), eventNano)
                     }, delay, TimeUnit.MILLISECONDS)
                 }
             }
         }
 
-        // 3. 60 Hz active heartbeat while any stick/button/trigger is held (prevents 500ms silence
-        //    during steady full-forward sprinting), dropping to 500ms only when completely neutral.
+        // 4. 60 Hz active heartbeat while any player's stick/button/trigger is held,
+        //    dropping to 500ms only when all connected controllers are completely neutral.
         keepaliveFuture = scheduler.scheduleAtFixedRate({
-            val snap = inputHandler.snapshot()
+            val frames = inputHandler.snapshots(activeSlotCount)
             val nowMs = SystemClock.elapsedRealtime()
             val idleMs = nowMs - lastSendElapsedMs
-            val holdPending = nowMs < leftThumbHoldUntilMs || nowMs < rightThumbHoldUntilMs
-            val targetInterval = if (snap.isActive() || holdPending) ACTIVE_HEARTBEAT_MS else IDLE_KEEPALIVE_MS
+            val anyActive = frames.any { it.isActive() }
+            val holdPending = (0 until frames.size).any { i ->
+                nowMs < leftThumbHoldUntilMs[i] || nowMs < rightThumbHoldUntilMs[i]
+            }
+            val targetInterval = if (anyActive || holdPending) ACTIVE_HEARTBEAT_MS else IDLE_KEEPALIVE_MS
             if (idleMs >= targetInterval) {
-                transmitFrameWithThumbHold(snap)
+                transmitFramesWithThumbHold(frames)
             }
         }, ACTIVE_HEARTBEAT_MS, ACTIVE_HEARTBEAT_MS, TimeUnit.MILLISECONDS)
     }
 
-    private fun transmitFrameWithThumbHold(rawFrame: GamepadFrame, eventNano: Long = 0L) {
+    private fun transmitFramesWithThumbHold(rawFrames: List<GamepadFrame>, eventNano: Long = 0L) {
         val nowMs = SystemClock.elapsedRealtime()
-        var effective = rawFrame
+        val effectiveFrames = ArrayList<GamepadFrame>(rawFrames.size)
 
-        if (rawFrame.leftThumb && !lastSentLeftThumb) {
-            leftThumbHoldUntilMs = nowMs + MIN_THUMB_CLICK_HOLD_MS
-        }
-        if (rawFrame.rightThumb && !lastSentRightThumb) {
-            rightThumbHoldUntilMs = nowMs + MIN_THUMB_CLICK_HOLD_MS
-        }
+        for (i in rawFrames.indices) {
+            val rawFrame = rawFrames[i]
+            var effective = rawFrame
 
-        if (!rawFrame.leftThumb && nowMs < leftThumbHoldUntilMs) {
-            effective = effective.copy(leftThumb = true)
-            if (leftThumbReleaseScheduled.compareAndSet(false, true)) {
-                val remaining = (leftThumbHoldUntilMs - nowMs).coerceAtLeast(1L)
-                scheduler.schedule({
-                    leftThumbReleaseScheduled.set(false)
-                    transmitFrameWithThumbHold(inputHandler.snapshot())
-                }, remaining, TimeUnit.MILLISECONDS)
+            if (rawFrame.leftThumb && !lastSentLeftThumb[i]) {
+                leftThumbHoldUntilMs[i] = nowMs + MIN_THUMB_CLICK_HOLD_MS
             }
-        }
-        if (!rawFrame.rightThumb && nowMs < rightThumbHoldUntilMs) {
-            effective = effective.copy(rightThumb = true)
-            if (rightThumbReleaseScheduled.compareAndSet(false, true)) {
-                val remaining = (rightThumbHoldUntilMs - nowMs).coerceAtLeast(1L)
-                scheduler.schedule({
-                    rightThumbReleaseScheduled.set(false)
-                    transmitFrameWithThumbHold(inputHandler.snapshot())
-                }, remaining, TimeUnit.MILLISECONDS)
+            if (rawFrame.rightThumb && !lastSentRightThumb[i]) {
+                rightThumbHoldUntilMs[i] = nowMs + MIN_THUMB_CLICK_HOLD_MS
             }
+
+            if (!rawFrame.leftThumb && nowMs < leftThumbHoldUntilMs[i]) {
+                effective = effective.copy(leftThumb = true)
+                if (leftThumbReleaseScheduled[i].compareAndSet(false, true)) {
+                    val remaining = (leftThumbHoldUntilMs[i] - nowMs).coerceAtLeast(1L)
+                    val slotIdx = i
+                    scheduler.schedule({
+                        leftThumbReleaseScheduled[slotIdx].set(false)
+                        transmitFramesWithThumbHold(inputHandler.snapshots(activeSlotCount))
+                    }, remaining, TimeUnit.MILLISECONDS)
+                }
+            }
+            if (!rawFrame.rightThumb && nowMs < rightThumbHoldUntilMs[i]) {
+                effective = effective.copy(rightThumb = true)
+                if (rightThumbReleaseScheduled[i].compareAndSet(false, true)) {
+                    val remaining = (rightThumbHoldUntilMs[i] - nowMs).coerceAtLeast(1L)
+                    val slotIdx = i
+                    scheduler.schedule({
+                        rightThumbReleaseScheduled[slotIdx].set(false)
+                        transmitFramesWithThumbHold(inputHandler.snapshots(activeSlotCount))
+                    }, remaining, TimeUnit.MILLISECONDS)
+                }
+            }
+
+            lastSentLeftThumb[i] = effective.leftThumb
+            lastSentRightThumb[i] = effective.rightThumb
+            effectiveFrames.add(effective)
         }
 
-        lastSentLeftThumb = effective.leftThumb
-        lastSentRightThumb = effective.rightThumb
-        transmitFrame(effective, eventNano)
+        transmitFrames(effectiveFrames, eventNano)
     }
 
-    private fun transmitFrame(frame: GamepadFrame, eventNano: Long = 0L) {
+    private fun transmitFrames(frames: List<GamepadFrame>, eventNano: Long = 0L) {
         val ch = inputChannel ?: return
         if (ch.state() != DataChannel.State.OPEN) return
         lastSendElapsedMs = SystemClock.elapsedRealtime()
         val pkt = InputPacketSerializer.buildGamepadPacket(
             sequence = sequence.incrementAndGet(),
             timestampMs = inputHandler.uptimeMs(),
-            frame = frame,
+            frames = frames,
         )
         sendBinary(ch, pkt)
         packetsSent.incrementAndGet()
