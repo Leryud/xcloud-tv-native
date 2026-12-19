@@ -31,7 +31,15 @@ data class GamepadFrame(
     val rightThumbY: Float = 0f,  // -1.0 .. 1.0 (Android: down=+1, inverted to xCloud up=+1)
     val leftTrigger: Float = 0f,  // 0.0 .. 1.0
     val rightTrigger: Float = 0f, // 0.0 .. 1.0
-)
+) {
+    fun isActive(): Boolean =
+        nexus || menu || view || a || b || x || y ||
+            dpadUp || dpadDown || dpadLeft || dpadRight ||
+            leftShoulder || rightShoulder || leftThumb || rightThumb ||
+            leftThumbX != 0f || leftThumbY != 0f ||
+            rightThumbX != 0f || rightThumbY != 0f ||
+            leftTrigger != 0f || rightTrigger != 0f
+}
 
 data class VibrationFrame(
     val gamepadIndex: Int,

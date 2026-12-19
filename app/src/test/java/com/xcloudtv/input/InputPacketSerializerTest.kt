@@ -1,6 +1,8 @@
 package com.xcloudtv.input
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -89,5 +91,13 @@ class InputPacketSerializerTest {
         assertEquals(250, vib.durationMs)
         assertEquals(0, vib.delayMs)
         assertEquals(1, vib.repeat)
+    }
+
+    @Test
+    fun gamepadFrameTracksActiveStateForHeartbeat() {
+        assertFalse(GamepadFrame().isActive())
+        assertTrue(GamepadFrame(leftThumbY = -1.0f).isActive())
+        assertTrue(GamepadFrame(leftThumb = true).isActive())
+        assertTrue(GamepadFrame(rightTrigger = 0.25f).isActive())
     }
 }

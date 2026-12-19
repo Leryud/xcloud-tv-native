@@ -37,7 +37,11 @@ class ControlAndMessageChannels(
     companion object {
         private const val TAG = "XCloudChannels"
         private const val CONTROL_ACCESS_KEY = "4BDB3609-C1F1-4195-9B37-FEFF45DA8B8E"
-        private const val KEEPALIVE_INTERVAL_MS = 500L
+        private const val ACTIVE_HEARTBEAT_MS = 16L // 60 Hz continuous updates while stick/button is held
+        private const val IDLE_KEEPALIVE_MS = 500L  // 2 Hz when controller is completely neutral
+        // Minimum hold window for L3/R3 stick clicks so a Wi-Fi TCP burst compressing DOWN+UP
+        // into <16ms never slips between two 60 Hz game ticks (e.g. Battlefield sprint toggle).
+        private const val MIN_THUMB_CLICK_HOLD_MS = 40L
     }
 
     private var messageChannel: DataChannel? = null
@@ -57,8 +61,18 @@ class ControlAndMessageChannels(
     }
     private var keepaliveFuture: ScheduledFuture<*>? = null
     private val analogFlushScheduled = AtomicBoolean(false)
+    private val leftThumbReleaseScheduled = AtomicBoolean(false)
+    private val rightThumbReleaseScheduled = AtomicBoolean(false)
     @Volatile
     private var lastSendElapsedMs = 0L
+    @Volatile
+    private var leftThumbHoldUntilMs = 0L
+    @Volatile
+    private var rightThumbHoldUntilMs = 0L
+    @Volatile
+    private var lastSentLeftThumb = false
+    @Volatile
+    private var lastSentRightThumb = false
     @Volatile
     private var handshakeDone = false
     @Volatile
@@ -284,28 +298,70 @@ class ControlAndMessageChannels(
         inputHandler.setStateChangeListener { frame, immediate ->
             val eventNano = System.nanoTime()
             if (immediate) {
-                scheduler.execute { transmitFrame(frame, eventNano) }
+                scheduler.execute { transmitFrameWithThumbHold(frame, eventNano) }
             } else {
                 val elapsed = SystemClock.elapsedRealtime() - lastSendElapsedMs
                 if (elapsed >= analogMinIntervalMs) {
-                    scheduler.execute { transmitFrame(inputHandler.snapshot(), eventNano) }
+                    scheduler.execute { transmitFrameWithThumbHold(inputHandler.snapshot(), eventNano) }
                 } else if (analogFlushScheduled.compareAndSet(false, true)) {
                     val delay = (analogMinIntervalMs - elapsed).coerceAtLeast(1L)
                     scheduler.schedule({
                         analogFlushScheduled.set(false)
-                        transmitFrame(inputHandler.snapshot(), eventNano)
+                        transmitFrameWithThumbHold(inputHandler.snapshot(), eventNano)
                     }, delay, TimeUnit.MILLISECONDS)
                 }
             }
         }
 
-        // 3. Low-overhead keepalive only when idle
+        // 3. 60 Hz active heartbeat while any stick/button/trigger is held (prevents 500ms silence
+        //    during steady full-forward sprinting), dropping to 500ms only when completely neutral.
         keepaliveFuture = scheduler.scheduleAtFixedRate({
-            val idleMs = SystemClock.elapsedRealtime() - lastSendElapsedMs
-            if (idleMs >= KEEPALIVE_INTERVAL_MS) {
-                transmitFrame(inputHandler.snapshot())
+            val snap = inputHandler.snapshot()
+            val nowMs = SystemClock.elapsedRealtime()
+            val idleMs = nowMs - lastSendElapsedMs
+            val holdPending = nowMs < leftThumbHoldUntilMs || nowMs < rightThumbHoldUntilMs
+            val targetInterval = if (snap.isActive() || holdPending) ACTIVE_HEARTBEAT_MS else IDLE_KEEPALIVE_MS
+            if (idleMs >= targetInterval) {
+                transmitFrameWithThumbHold(snap)
             }
-        }, KEEPALIVE_INTERVAL_MS, KEEPALIVE_INTERVAL_MS, TimeUnit.MILLISECONDS)
+        }, ACTIVE_HEARTBEAT_MS, ACTIVE_HEARTBEAT_MS, TimeUnit.MILLISECONDS)
+    }
+
+    private fun transmitFrameWithThumbHold(rawFrame: GamepadFrame, eventNano: Long = 0L) {
+        val nowMs = SystemClock.elapsedRealtime()
+        var effective = rawFrame
+
+        if (rawFrame.leftThumb && !lastSentLeftThumb) {
+            leftThumbHoldUntilMs = nowMs + MIN_THUMB_CLICK_HOLD_MS
+        }
+        if (rawFrame.rightThumb && !lastSentRightThumb) {
+            rightThumbHoldUntilMs = nowMs + MIN_THUMB_CLICK_HOLD_MS
+        }
+
+        if (!rawFrame.leftThumb && nowMs < leftThumbHoldUntilMs) {
+            effective = effective.copy(leftThumb = true)
+            if (leftThumbReleaseScheduled.compareAndSet(false, true)) {
+                val remaining = (leftThumbHoldUntilMs - nowMs).coerceAtLeast(1L)
+                scheduler.schedule({
+                    leftThumbReleaseScheduled.set(false)
+                    transmitFrameWithThumbHold(inputHandler.snapshot())
+                }, remaining, TimeUnit.MILLISECONDS)
+            }
+        }
+        if (!rawFrame.rightThumb && nowMs < rightThumbHoldUntilMs) {
+            effective = effective.copy(rightThumb = true)
+            if (rightThumbReleaseScheduled.compareAndSet(false, true)) {
+                val remaining = (rightThumbHoldUntilMs - nowMs).coerceAtLeast(1L)
+                scheduler.schedule({
+                    rightThumbReleaseScheduled.set(false)
+                    transmitFrameWithThumbHold(inputHandler.snapshot())
+                }, remaining, TimeUnit.MILLISECONDS)
+            }
+        }
+
+        lastSentLeftThumb = effective.leftThumb
+        lastSentRightThumb = effective.rightThumb
+        transmitFrame(effective, eventNano)
     }
 
     private fun transmitFrame(frame: GamepadFrame, eventNano: Long = 0L) {

@@ -36,31 +36,30 @@ class GamepadInputHandler(
         val down = event.action == KeyEvent.ACTION_DOWN
         if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) return false
 
-        val handled = updateState { cur ->
-            when (event.keyCode) {
-                KeyEvent.KEYCODE_BUTTON_A -> cur.copy(a = down)
-                KeyEvent.KEYCODE_BUTTON_B -> cur.copy(b = down)
-                KeyEvent.KEYCODE_BUTTON_X -> cur.copy(x = down)
-                KeyEvent.KEYCODE_BUTTON_Y -> cur.copy(y = down)
-                KeyEvent.KEYCODE_BUTTON_L1 -> cur.copy(leftShoulder = down)
-                KeyEvent.KEYCODE_BUTTON_R1 -> cur.copy(rightShoulder = down)
-                KeyEvent.KEYCODE_BUTTON_THUMBL -> cur.copy(leftThumb = down)
-                KeyEvent.KEYCODE_BUTTON_THUMBR -> cur.copy(rightThumb = down)
-                KeyEvent.KEYCODE_BUTTON_START -> cur.copy(menu = down)
-                KeyEvent.KEYCODE_BUTTON_SELECT -> cur.copy(view = down)
-                KeyEvent.KEYCODE_BUTTON_MODE -> cur.copy(nexus = down)
-                KeyEvent.KEYCODE_DPAD_UP -> cur.copy(dpadUp = down)
-                KeyEvent.KEYCODE_DPAD_DOWN -> cur.copy(dpadDown = down)
-                KeyEvent.KEYCODE_DPAD_LEFT -> cur.copy(dpadLeft = down)
-                KeyEvent.KEYCODE_DPAD_RIGHT -> cur.copy(dpadRight = down)
-                KeyEvent.KEYCODE_BUTTON_L2 -> cur.copy(leftTrigger = if (down) 1f else 0f)
-                KeyEvent.KEYCODE_BUTTON_R2 -> cur.copy(rightTrigger = if (down) 1f else 0f)
-                else -> return false
-            }
+        val mapper: ((GamepadFrame) -> GamepadFrame) = when (event.keyCode) {
+            KeyEvent.KEYCODE_BUTTON_A -> { cur -> cur.copy(a = down) }
+            KeyEvent.KEYCODE_BUTTON_B -> { cur -> cur.copy(b = down) }
+            KeyEvent.KEYCODE_BUTTON_X -> { cur -> cur.copy(x = down) }
+            KeyEvent.KEYCODE_BUTTON_Y -> { cur -> cur.copy(y = down) }
+            KeyEvent.KEYCODE_BUTTON_L1 -> { cur -> cur.copy(leftShoulder = down) }
+            KeyEvent.KEYCODE_BUTTON_R1 -> { cur -> cur.copy(rightShoulder = down) }
+            KeyEvent.KEYCODE_BUTTON_THUMBL -> { cur -> cur.copy(leftThumb = down) }
+            KeyEvent.KEYCODE_BUTTON_THUMBR -> { cur -> cur.copy(rightThumb = down) }
+            KeyEvent.KEYCODE_BUTTON_START -> { cur -> cur.copy(menu = down) }
+            KeyEvent.KEYCODE_BUTTON_SELECT -> { cur -> cur.copy(view = down) }
+            KeyEvent.KEYCODE_BUTTON_MODE -> { cur -> cur.copy(nexus = down) }
+            KeyEvent.KEYCODE_DPAD_UP -> { cur -> cur.copy(dpadUp = down) }
+            KeyEvent.KEYCODE_DPAD_DOWN -> { cur -> cur.copy(dpadDown = down) }
+            KeyEvent.KEYCODE_DPAD_LEFT -> { cur -> cur.copy(dpadLeft = down) }
+            KeyEvent.KEYCODE_DPAD_RIGHT -> { cur -> cur.copy(dpadRight = down) }
+            KeyEvent.KEYCODE_BUTTON_L2 -> { cur -> cur.copy(leftTrigger = if (down) 1f else 0f) }
+            KeyEvent.KEYCODE_BUTTON_R2 -> { cur -> cur.copy(rightTrigger = if (down) 1f else 0f) }
+            else -> return false
         }
 
+        val changed = updateState(mapper)
         val current = stateRef.get()
-        if (handled) {
+        if (changed) {
             onStateChanged?.invoke(current, true)
         }
         if (current.view && current.menu) {
@@ -71,14 +70,21 @@ class GamepadInputHandler(
         } else {
             chordTriggered = false
         }
-        return handled
+        // Always consume recognized gamepad keycodes (including Android key repeats)
+        // so held buttons never leak to Android TV's window/focus dispatcher.
+        return true
     }
 
     fun onGenericMotionEvent(event: MotionEvent): Boolean {
         if (event.action != MotionEvent.ACTION_MOVE) return false
-        if ((event.source and InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK &&
-            (event.source and InputDevice.SOURCE_GAMEPAD) != InputDevice.SOURCE_GAMEPAD
-        ) {
+        val isJoystick = (event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+        val isGamepad = (event.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+        if (!isJoystick && !isGamepad) {
+            return false
+        }
+        // Ignore TV remotes that declare SOURCE_JOYSTICK alongside Consumer Control without gamepad keys
+        val dev = event.device
+        if (dev != null && !isGamepad && (dev.sources and InputDevice.SOURCE_GAMEPAD) != InputDevice.SOURCE_GAMEPAD) {
             return false
         }
 
@@ -119,7 +125,7 @@ class GamepadInputHandler(
         return true
     }
 
-    fun uptimeMs(): Double = SystemClock.elapsedRealtime().toDouble()
+    fun uptimeMs(): Double = SystemClock.elapsedRealtimeNanos() / 1_000_000.0
 
     private fun applyDeadzone(v: Float): Float = if (abs(v) < stickDeadzone) 0f else v
 
