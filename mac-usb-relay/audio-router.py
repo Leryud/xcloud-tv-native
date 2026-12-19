@@ -13,6 +13,7 @@ Companion Mac daemon for xcloud-tv-native:
 """
 
 import ctypes
+import json
 import os
 import signal
 import socket
@@ -29,6 +30,8 @@ AUDIO_BUFFER = os.environ.get("AUDIO_BUFFER", "120")
 AUDIO_CODEC = os.environ.get("AUDIO_CODEC", "opus")
 AUDIO_BITRATE = os.environ.get("AUDIO_BITRATE", "128K")
 USB_VENDOR = int(os.environ.get("USB_VENDOR", "0x045e"), 0)
+QMP_SOCK = os.environ.get("QMP_SOCK", str(Path(__file__).resolve().parent / "qmp.sock"))
+QMP_USB_ID = os.environ.get("QMP_USB_ID", "xbox0")
 STATE_FILE = Path(os.environ.get("AUDIO_STATE_FILE", str(Path(__file__).resolve().parent / ".audio-route")))
 ADB_VENDOR_KEYS = os.environ.get("ADB_VENDOR_KEYS", "")
 
@@ -242,11 +245,68 @@ class AudioRouter:
             self._stop_scrcpy_locked()
 
 
+def qmp_execute(command: str, arguments: dict[str, object] | None = None) -> dict[str, object] | None:
+    """Sends a single QMP command to QEMU's local Unix socket (if present)."""
+    if not QMP_SOCK or not os.path.exists(QMP_SOCK):
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(2.0)
+            s.connect(QMP_SOCK)
+            f = s.makefile("rwb", buffering=0)
+            # Read QMP greeting
+            f.readline()
+            # Negotiate capabilities
+            f.write(b'{"execute":"qmp_capabilities"}\r\n')
+            f.readline()
+            payload: dict[str, object] = {"execute": command}
+            if arguments:
+                payload["arguments"] = arguments
+            f.write((json.dumps(payload) + "\r\n").encode("utf-8"))
+            # Read until a return/error object arrives (skipping async QMP events)
+            for _ in range(8):
+                line = f.readline()
+                if not line:
+                    break
+                msg = json.loads(line.decode("utf-8", errors="ignore"))
+                if "return" in msg or "error" in msg:
+                    return msg
+    except OSError as exc:
+        log(f"QMP {command} skipped ({exc})")
+    except Exception as exc:
+        log(f"QMP {command} error: {exc}")
+    return None
+
+
+def qmp_detach_usb() -> None:
+    res = qmp_execute("device_del", {"id": QMP_USB_ID})
+    if res is not None:
+        log(f"QMP device_del {QMP_USB_ID} -> {res}")
+
+
+def qmp_attach_usb(vendor_id: int) -> None:
+    res = qmp_execute(
+        "device_add",
+        {
+            "driver": "usb-host",
+            "id": QMP_USB_ID,
+            "bus": "xhci.0",
+            "vendorid": vendor_id,
+            "guest-reset": False,
+        },
+    )
+    if res is not None:
+        log(f"QMP device_add {QMP_USB_ID} (0x{vendor_id:04x}) -> {res}")
+
+
 def usb_hotplug_preconfig_loop(stop_event: threading.Event, vendor_id: int) -> None:
     """
-    Watches for newly attached vendor-specific Xbox USB devices (0x045e) on macOS and sets
-    bConfigurationValue=1 immediately so QEMU's usb-host hotplug succeeds without -EPIPE.
-    Only opens newly-seen (bus, address) tuples so already-claimed QEMU devices are untouched.
+    Deterministic macOS Xbox USB hotplug orchestrator (zero VM restart required):
+      - On disconnect: tells QEMU via QMP `device_del` to release the stale USB host device
+        so QEMU won't race macOS on the next plug-in.
+      - On reconnect / hotplug: detaches any stale QEMU device, sets `bConfigurationValue=1`
+        via libusb, waits 300ms for macOS IOKit to publish IOUSBHostInterface children, and
+        cleanly re-attaches via QMP `device_add` (`guest-reset=false`).
     """
     if sys.platform != "darwin":
         return
@@ -308,8 +368,35 @@ def usb_hotplug_preconfig_loop(stop_event: threading.Event, vendor_id: int) -> N
     if lib.libusb_init(ctypes.byref(ctx)) != 0:
         return
 
-    log(f"macOS Xbox USB hotplug pre-configurator active for vendor 0x{vendor_id:04x}")
+    def configure_device_once() -> bool:
+        devs = ctypes.POINTER(ctypes.c_void_p)()
+        cnt = lib.libusb_get_device_list(ctx, ctypes.byref(devs))
+        ok = False
+        try:
+            for i in range(max(0, cnt)):
+                dev = devs[i]
+                desc = DevDesc()
+                if lib.libusb_get_device_descriptor(dev, ctypes.byref(desc)) == 0 and desc.idVendor == vendor_id:
+                    h = ctypes.c_void_p()
+                    if lib.libusb_open(dev, ctypes.byref(h)) == 0:
+                        cfg = ctypes.c_int(0)
+                        if lib.libusb_get_configuration(h, ctypes.byref(cfg)) == 0:
+                            if cfg.value == 0:
+                                set_rc = lib.libusb_set_configuration(h, 1)
+                                log(f"Hotplug 0x{desc.idVendor:04x}:0x{desc.idProduct:04x}: set_configuration(1) -> rc={set_rc}")
+                                ok = (set_rc == 0)
+                            else:
+                                log(f"Hotplug 0x{desc.idVendor:04x}:0x{desc.idProduct:04x}: already cfg={cfg.value}")
+                                ok = True
+                        lib.libusb_close(h)
+        finally:
+            if cnt >= 0:
+                lib.libusb_free_device_list(devs, 1)
+        return ok
+
+    log(f"macOS Xbox USB QMP hotplug orchestrator active for vendor 0x{vendor_id:04x} (qmp={QMP_SOCK})")
     seen: set[tuple[int, int]] = set()
+    first_scan = True
     try:
         while not stop_event.is_set():
             devs = ctypes.POINTER(ctypes.c_void_p)()
@@ -321,28 +408,33 @@ def usb_hotplug_preconfig_loop(stop_event: threading.Event, vendor_id: int) -> N
                 if lib.libusb_get_device_descriptor(dev, ctypes.byref(desc)) == 0 and desc.idVendor == vendor_id:
                     key = (int(lib.libusb_get_bus_number(dev)), int(lib.libusb_get_device_address(dev)))
                     current.add(key)
-                    if key not in seen:
-                        h = ctypes.c_void_p()
-                        rc = lib.libusb_open(dev, ctypes.byref(h))
-                        if rc == 0:
-                            cfg = ctypes.c_int(0)
-                            if lib.libusb_get_configuration(h, ctypes.byref(cfg)) == 0 and cfg.value == 0:
-                                set_rc = lib.libusb_set_configuration(h, 1)
-                                log(
-                                    f"Hotplug 0x{desc.idVendor:04x}:0x{desc.idProduct:04x} "
-                                    f"(bus {key[0]} addr {key[1]}): set_configuration(1) -> rc={set_rc}"
-                                )
-                            else:
-                                log(
-                                    f"Hotplug 0x{desc.idVendor:04x}:0x{desc.idProduct:04x} "
-                                    f"(bus {key[0]} addr {key[1]}): already cfg={cfg.value}"
-                                )
-                            lib.libusb_close(h)
-                            seen.add(key)
             if cnt >= 0:
                 lib.libusb_free_device_list(devs, 1)
-            # Prune disconnected devices so re-plugging triggers cfg=1 again
-            seen.intersection_update(current)
+
+            if first_scan:
+                seen = set(current)
+                first_scan = False
+            else:
+                removed = seen - current
+                added = current - seen
+                if removed:
+                    log(f"Xbox USB disconnected ({removed}); detaching QEMU {QMP_USB_ID}")
+                    qmp_detach_usb()
+                    seen.difference_update(removed)
+                if added:
+                    log(f"Xbox USB hotplugged ({added}); orchestrating cfg=1 + QMP re-attach...")
+                    # Ensure QEMU isn't holding a stale usb-host device before setting cfg=1
+                    qmp_detach_usb()
+                    stop_event.wait(0.15)
+                    for attempt in range(5):
+                        if configure_device_once():
+                            break
+                        stop_event.wait(0.15)
+                    # Give macOS IOKit time to publish IOUSBHostInterface children before QEMU claims it
+                    stop_event.wait(0.30)
+                    qmp_attach_usb(vendor_id)
+                    seen.update(added)
+
             stop_event.wait(0.15)
     finally:
         lib.libusb_exit(ctx)

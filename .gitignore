@@ -25,5 +25,6 @@ mac-usb-relay/id_ed25519*
 mac-usb-relay/adbkey*
 mac-usb-relay/.cloud-init-done
 mac-usb-relay/.audio-route
+mac-usb-relay/qmp.sock
 mac-usb-relay/seed/user-data
 mac-usb-relay/seed/meta-data

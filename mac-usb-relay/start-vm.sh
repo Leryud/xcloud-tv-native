@@ -14,7 +14,7 @@ LIBUSB_DYLIB="$(brew --prefix libusb)/lib/libusb-1.0.dylib"
 # which prevents QEMU's libusb backend from claiming interfaces (-EPIPE on all transfers).
 # Pre-setting configuration 1 on the host creates macOS IOUSBHostInterface nodes first.
 python3 - "${USB_VENDOR}" "${LIBUSB_DYLIB}" <<'PY' || true
-import ctypes, sys
+import ctypes, sys, time
 vid = int(sys.argv[1], 0)
 try:
     lib = ctypes.CDLL(sys.argv[2])
@@ -58,18 +58,23 @@ for i in range(max(0, cnt)):
             cfg = ctypes.c_int(0)
             if lib.libusb_get_configuration(h, ctypes.byref(cfg)) == 0 and cfg.value == 0:
                 lib.libusb_set_configuration(h, 1)
+                time.sleep(0.25)
             lib.libusb_close(h)
 if cnt >= 0:
     lib.libusb_free_device_list(devs, 1)
 lib.libusb_exit(ctx)
 PY
 
+QMP_SOCK="${QMP_SOCK:-${DIR}/qmp.sock}"
+rm -f "${QMP_SOCK}"
+
 USB_ARGS=(-device qemu-xhci,id=xhci)
 if [[ -n "$USB_PRODUCT" ]]; then
-  USB_ARGS+=(-device "usb-host,bus=xhci.0,vendorid=${USB_VENDOR},productid=${USB_PRODUCT},guest-reset=false")
+  USB_ARGS+=(-device "usb-host,id=xbox0,bus=xhci.0,vendorid=${USB_VENDOR},productid=${USB_PRODUCT},guest-reset=false")
 else
-  # Claims any plugged/hotplugged Microsoft Xbox USB device (wired 1697 or wireless adapter)
-  USB_ARGS+=(-device "usb-host,bus=xhci.0,vendorid=${USB_VENDOR},guest-reset=false")
+  # Claims any plugged Microsoft Xbox USB device (wired 1697 or wireless adapter);
+  # id=xbox0 allows audio-router.py to cleanly detach/re-attach via QMP on USB hotplug.
+  USB_ARGS+=(-device "usb-host,id=xbox0,bus=xhci.0,vendorid=${USB_VENDOR},guest-reset=false")
 fi
 
 SEED_ARGS=()
@@ -90,4 +95,5 @@ exec qemu-system-aarch64 \
   "${SEED_ARGS[@]+"${SEED_ARGS[@]}"}" \
   -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
   -device virtio-net-pci,netdev=net0 \
+  -qmp "unix:${QMP_SOCK},server=on,wait=off" \
   "${USB_ARGS[@]}"
