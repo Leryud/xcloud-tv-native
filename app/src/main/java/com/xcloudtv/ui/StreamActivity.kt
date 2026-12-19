@@ -57,6 +57,7 @@ class StreamActivity : AppCompatActivity() {
         const val EXTRA_WIDTH = "width"
         const val EXTRA_HEIGHT = "height"
         const val EXTRA_BITRATE_KBPS = "bitrate_kbps"
+        const val EXTRA_PREFER_HIGH_PROFILE = "prefer_high_profile"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -98,6 +99,7 @@ class StreamActivity : AppCompatActivity() {
         val width = intent.getIntExtra(EXTRA_WIDTH, 1920)
         val height = intent.getIntExtra(EXTRA_HEIGHT, 1080)
         val bitrateKbps = intent.getIntExtra(EXTRA_BITRATE_KBPS, 12000)
+        val preferHighProfile = intent.getBooleanExtra(EXTRA_PREFER_HIGH_PROFILE, false)
 
         inputHandler = GamepadInputHandler(stickDeadzone = 0.06f) {
             runOnUiThread { if (!exiting) toggleMenuOverlay() }
@@ -138,6 +140,7 @@ class StreamActivity : AppCompatActivity() {
             width = width,
             height = height,
             maxBitrateKbps = bitrateKbps,
+            preferHighProfile = preferHighProfile,
             isHudEnabled = { hudVisible || menuOverlay.visibility == View.VISIBLE },
             telemetryServer = telemetry,
             onStatus = { msg -> runOnUiThread { updateStatus(msg) } },

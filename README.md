@@ -60,7 +60,7 @@ adb shell am start -n com.xcloudtv/.ui.MainActivity
 
 ### Controls
 
-- **Top bar**: Toggle **`Audio: Projector`** / **`Audio: Mac`** (switches live between TV/projector HDMI and Mac Opus audio via `audio-router.py`), **`1080p • 12M`** / **`720p • 8M`**, cycle xCloud **Region**, or **Sign Out**.
+- **Top bar**: Toggle **`Audio: Projector`** / **`Audio: Mac`** (switches live between TV/projector HDMI and Mac Opus audio via `audio-router.py`), cycle quality presets (**`1080p Fast • 12M`** default for sub-frame `6.4 ms` DT, **`1080p Crisp • 15M`**, **`1080p HQ • 20M`**, **`1440p Max • 25M`**, **`720p Ultra • 8M`**), cycle xCloud **Region**, or **Sign Out**.
 - **In-stream menu**: Press **`View + Menu`** (`Select + Start`) together — or **Back** on the TV remote — to open Xbox Guide, toggle the Stats HUD, switch **Audio Output (Projector ↔ Mac)** live mid-game, request a keyframe, or exit the stream cleanly.
 
 ## Quick Start: Optional Mac M1 Xbox USB Relay

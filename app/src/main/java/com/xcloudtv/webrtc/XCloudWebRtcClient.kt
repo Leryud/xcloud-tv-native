@@ -64,6 +64,7 @@ class XCloudWebRtcClient(
     private val width: Int,
     private val height: Int,
     private val maxBitrateKbps: Int,
+    private val preferHighProfile: Boolean = false,
     private val isHudEnabled: () -> Boolean,
     private val telemetryServer: TelemetryServer? = null,
     private val onStatus: (String) -> Unit,
@@ -210,7 +211,7 @@ class XCloudWebRtcClient(
 
         onStatus("Creating WebRTC offer...")
         val offer = createOfferSuspend(pc)
-        val mungedOffer = SdpMunger.preferH264AndSetBitrate(offer.description, maxBitrateKbps)
+        val mungedOffer = SdpMunger.preferH264AndSetBitrate(offer.description, maxBitrateKbps, preferHighProfile)
         setLocalDescriptionSuspend(pc, SessionDescription(SessionDescription.Type.OFFER, mungedOffer))
 
         onStatus("Negotiating SDP with xCloud...")

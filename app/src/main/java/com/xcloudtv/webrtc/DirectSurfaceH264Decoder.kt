@@ -535,9 +535,9 @@ class DirectSurfaceH264Decoder(
     }
 
     private fun applyLowLatencyAdaptiveFormat(format: MediaFormat, name: String, width: Int, height: Int) {
-        // Adaptive playback bounds prevent codec teardown on dynamic 720p <-> 1080p stream changes
-        putIntSafe(format, MediaFormat.KEY_MAX_WIDTH, maxOf(1920, width))
-        putIntSafe(format, MediaFormat.KEY_MAX_HEIGHT, maxOf(1080, height))
+        // Adaptive playback bounds prevent codec teardown on dynamic 720p <-> 1080p <-> 1440p changes
+        putIntSafe(format, MediaFormat.KEY_MAX_WIDTH, maxOf(2560, width))
+        putIntSafe(format, MediaFormat.KEY_MAX_HEIGHT, maxOf(1440, height))
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             putIntSafe(format, MediaFormat.KEY_LOW_LATENCY, 1)

@@ -35,6 +35,31 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
+enum class StreamQualityPreset(
+    val id: String,
+    val label: String,
+    val width: Int,
+    val height: Int,
+    val bitrateKbps: Int,
+    val preferHighProfile: Boolean,
+) {
+    P1080_FAST("1080p_fast", "1080p Fast • 12M", 1920, 1080, 12000, preferHighProfile = false),
+    P1080_CRISP("1080p_crisp", "1080p Crisp • 15M", 1920, 1080, 15000, preferHighProfile = true),
+    P1080_HQ("1080p_hq", "1080p HQ • 20M", 1920, 1080, 20000, preferHighProfile = true),
+    P1440_MAX("1440p_max", "1440p Max • 25M", 2560, 1440, 25000, preferHighProfile = true),
+    P720_FAST("720p_fast", "720p Ultra • 8M", 1280, 720, 8000, preferHighProfile = false);
+
+    fun next(): StreamQualityPreset {
+        val all = values()
+        return all[(ordinal + 1) % all.size]
+    }
+
+    companion object {
+        fun fromId(raw: String?): StreamQualityPreset =
+            values().firstOrNull { it.id == raw } ?: P1080_FAST
+    }
+}
+
 /**
  * Ultra-lightweight native Android TV launcher & Device Code login UI (zero WebView).
  * Includes instant search, persistent Favorites (toggle with Y button or long-press),
@@ -53,7 +78,7 @@ class MainActivity : AppCompatActivity() {
     private var favoriteIds: Set<String> = emptySet()
     private var filterMode: LibraryFilterMode = LibraryFilterMode.ALL
     private var searchQuery: String = ""
-    private var use1080p: Boolean = true // Default 1080p60 @ 12 Mbps; toggleable to 720p60 @ 8 Mbps
+    private var qualityPreset: StreamQualityPreset = StreamQualityPreset.P1080_FAST
     private var audioRoute: AudioRoute = AudioRoute.PROJECTOR
     private var authJob: Job? = null
 
@@ -85,6 +110,9 @@ class MainActivity : AppCompatActivity() {
         audioRouteController = AudioRouteController(this)
         favoriteIds = favoritesStore.getAll()
         audioRoute = audioRouteController.getSavedRoute()
+        qualityPreset = StreamQualityPreset.fromId(
+            getSharedPreferences("xcloud_tv_prefs", MODE_PRIVATE).getString("quality_preset", null),
+        )
         buildUi()
         scope.launch { audioRouteController.syncSavedRoute() }
         startAuthFlow()
@@ -148,9 +176,13 @@ class MainActivity : AppCompatActivity() {
         }
         topBar.addView(audioToggleBtn)
 
-        resToggleBtn = makeTopButton("1080p • 12M") {
-            use1080p = !use1080p
-            resToggleBtn.text = if (use1080p) "1080p • 12M" else "720p • 8M"
+        resToggleBtn = makeTopButton(qualityPreset.label) {
+            qualityPreset = qualityPreset.next()
+            resToggleBtn.text = qualityPreset.label
+            getSharedPreferences("xcloud_tv_prefs", MODE_PRIVATE)
+                .edit()
+                .putString("quality_preset", qualityPreset.id)
+                .apply()
         }
         topBar.addView(resToggleBtn)
 
@@ -414,9 +446,10 @@ class MainActivity : AppCompatActivity() {
             putExtra(StreamActivity.EXTRA_GS_TOKEN, auth.gsToken)
             putExtra(StreamActivity.EXTRA_TITLE_ID, title.titleId)
             putExtra(StreamActivity.EXTRA_TITLE_NAME, title.name)
-            putExtra(StreamActivity.EXTRA_WIDTH, if (use1080p) 1920 else 1280)
-            putExtra(StreamActivity.EXTRA_HEIGHT, if (use1080p) 1080 else 720)
-            putExtra(StreamActivity.EXTRA_BITRATE_KBPS, if (use1080p) 12000 else 8000)
+            putExtra(StreamActivity.EXTRA_WIDTH, qualityPreset.width)
+            putExtra(StreamActivity.EXTRA_HEIGHT, qualityPreset.height)
+            putExtra(StreamActivity.EXTRA_BITRATE_KBPS, qualityPreset.bitrateKbps)
+            putExtra(StreamActivity.EXTRA_PREFER_HIGH_PROFILE, qualityPreset.preferHighProfile)
         }
         startActivity(intent)
     }

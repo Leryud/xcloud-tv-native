@@ -6,7 +6,11 @@ package com.xcloudtv.webrtc
  */
 object SdpMunger {
 
-    fun preferH264AndSetBitrate(sdp: String, maxBitrateKbps: Int): String {
+    fun preferH264AndSetBitrate(
+        sdp: String,
+        maxBitrateKbps: Int,
+        preferHighProfile: Boolean = false,
+    ): String {
         val lines = sdp.split("\r\n", "\n").toMutableList()
         val mVideoIdx = lines.indexOfFirst { it.startsWith("m=video ") }
         if (mVideoIdx < 0) return sdp
@@ -15,23 +19,30 @@ object SdpMunger {
             .firstOrNull { lines[it].startsWith("m=") }
             ?: lines.size
 
-        // Find H264 payload types in the video media section
+        // Find H264 payload types in the video media section and rank by profile preference
         val h264Payloads = mutableListOf<String>()
         val h264Regex = Regex("^a=rtpmap:(\\d+) H264/", RegexOption.IGNORE_CASE)
+        val fmtpProfileRegex = Regex("^a=fmtp:(\\d+)\\s+.*profile-level-id=([0-9a-fA-F]{6})", RegexOption.IGNORE_CASE)
+        val profileByPayload = mutableMapOf<String, String>()
         for (i in (mVideoIdx + 1) until nextMediaIdx) {
-            val match = h264Regex.find(lines[i])
-            if (match != null) {
-                h264Payloads.add(match.groupValues[1])
+            val line = lines[i]
+            h264Regex.find(line)?.let { h264Payloads.add(it.groupValues[1]) }
+            fmtpProfileRegex.find(line)?.let {
+                profileByPayload[it.groupValues[1]] = it.groupValues[2].lowercase()
             }
         }
 
-        // Reorder m=video payload list so H264 payloads appear first
+        // Reorder m=video payload list:
+        // - preferHighProfile=true: High (CABAC) > Main > Baseline (cleaner image)
+        // - preferHighProfile=false: Baseline (CAVLC) > Main > High (minimum Amlogic decode latency)
         if (h264Payloads.isNotEmpty()) {
             val parts = lines[mVideoIdx].split(" ")
             if (parts.size > 3) {
                 val header = parts.take(3)
                 val existing = parts.drop(3)
-                val prioritized = h264Payloads.filter { it in existing }
+                val prioritized = h264Payloads
+                    .filter { it in existing }
+                    .sortedBy { pt -> h264ProfileRank(profileByPayload[pt], preferHighProfile) }
                 val rest = existing.filterNot { it in prioritized }
                 lines[mVideoIdx] = (header + prioritized + rest).joinToString(" ")
             }
@@ -96,5 +107,24 @@ object SdpMunger {
         val joined = lines.filterIndexed { idx, line -> idx < lines.lastIndex || line.isNotEmpty() }
             .joinToString("\r\n")
         return "$joined\r\n"
+    }
+
+    private fun h264ProfileRank(profileLevelId: String?, preferHighProfile: Boolean): Int {
+        val prefix = profileLevelId?.take(2) ?: return 3
+        return if (preferHighProfile) {
+            when (prefix) {
+                "64" -> 0 // High Profile (CABAC + 8x8 transform -> cleanest image)
+                "4d" -> 1 // Main Profile
+                "42" -> 2 // Constrained Baseline
+                else -> 3
+            }
+        } else {
+            when (prefix) {
+                "42" -> 0 // Constrained Baseline (CAVLC -> lowest HW decode latency)
+                "4d" -> 1 // Main Profile
+                "64" -> 2 // High Profile
+                else -> 3
+            }
+        }
     }
 }
