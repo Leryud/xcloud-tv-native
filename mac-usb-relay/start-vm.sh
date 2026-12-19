@@ -55,10 +55,9 @@ for i in range(max(0, cnt)):
     if lib.libusb_get_device_descriptor(devs[i], ctypes.byref(desc)) == 0 and desc.idVendor == vid:
         h = ctypes.c_void_p()
         if lib.libusb_open(devs[i], ctypes.byref(h)) == 0:
-            cfg = ctypes.c_int(0)
-            if lib.libusb_get_configuration(h, ctypes.byref(cfg)) == 0 and cfg.value == 0:
-                lib.libusb_set_configuration(h, 1)
-                time.sleep(0.25)
+            # Always force cfg=1 even if macOS reports cfg=1 with missing IOUSBHostInterface nodes
+            lib.libusb_set_configuration(h, 1)
+            time.sleep(0.25)
             lib.libusb_close(h)
 if cnt >= 0:
     lib.libusb_free_device_list(devs, 1)

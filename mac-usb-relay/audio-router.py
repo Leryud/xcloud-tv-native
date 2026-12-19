@@ -379,15 +379,10 @@ def usb_hotplug_preconfig_loop(stop_event: threading.Event, vendor_id: int) -> N
                 if lib.libusb_get_device_descriptor(dev, ctypes.byref(desc)) == 0 and desc.idVendor == vendor_id:
                     h = ctypes.c_void_p()
                     if lib.libusb_open(dev, ctypes.byref(h)) == 0:
-                        cfg = ctypes.c_int(0)
-                        if lib.libusb_get_configuration(h, ctypes.byref(cfg)) == 0:
-                            if cfg.value == 0:
-                                set_rc = lib.libusb_set_configuration(h, 1)
-                                log(f"Hotplug 0x{desc.idVendor:04x}:0x{desc.idProduct:04x}: set_configuration(1) -> rc={set_rc}")
-                                ok = (set_rc == 0)
-                            else:
-                                log(f"Hotplug 0x{desc.idVendor:04x}:0x{desc.idProduct:04x}: already cfg={cfg.value}")
-                                ok = True
+                        # Always force set_configuration(1) so macOS IOKit publishes IOUSBHostInterface nodes
+                        set_rc = lib.libusb_set_configuration(h, 1)
+                        log(f"Hotplug 0x{desc.idVendor:04x}:0x{desc.idProduct:04x}: set_configuration(1) -> rc={set_rc}")
+                        ok = (set_rc == 0)
                         lib.libusb_close(h)
         finally:
             if cnt >= 0:
