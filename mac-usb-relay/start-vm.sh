@@ -7,13 +7,29 @@ VM_CPUS="${VM_CPUS:-2}"
 SSH_PORT="${SSH_PORT:-2222}"
 USB_VENDOR="${USB_VENDOR:-0x045e}"
 USB_PRODUCT="${USB_PRODUCT:-}"
+QMP_SOCK="${QMP_SOCK:-${DIR}/qmp.sock}"
+VM_AUTO_RESTART="${VM_AUTO_RESTART:-1}"
 QEMU_SHARE="$(brew --prefix qemu)/share/qemu"
 LIBUSB_DYLIB="$(brew --prefix libusb)/lib/libusb-1.0.dylib"
 
-# macOS leaves vendor-specific (class 0xff) Xbox USB devices at bConfigurationValue=0,
-# which prevents QEMU's libusb backend from claiming interfaces (-EPIPE on all transfers).
-# Pre-setting configuration 1 on the host creates macOS IOUSBHostInterface nodes first.
-python3 - "${USB_VENDOR}" "${LIBUSB_DYLIB}" <<'PY' || true
+STOPPING=0
+QEMU_PID=""
+
+cleanup() {
+  STOPPING=1
+  if [[ -n "${QEMU_PID}" ]] && kill -0 "${QEMU_PID}" 2>/dev/null; then
+    kill -TERM "${QEMU_PID}" 2>/dev/null || true
+    wait "${QEMU_PID}" 2>/dev/null || true
+  fi
+  rm -f "${QMP_SOCK}"
+  exit 0
+}
+trap cleanup INT TERM
+
+preconfig_xbox_usb() {
+  # macOS leaves vendor-specific (class 0xff) Xbox USB devices without IOUSBHostInterface nodes
+  # (or with stale interface state after unplug/replug). Force cfg=1 before starting QEMU.
+  python3 - "${USB_VENDOR}" "${LIBUSB_DYLIB}" <<'PY' || true
 import ctypes, sys, time
 vid = int(sys.argv[1], 0)
 try:
@@ -41,8 +57,6 @@ lib.libusb_get_device_descriptor.restype = ctypes.c_int
 lib.libusb_open.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
 lib.libusb_open.restype = ctypes.c_int
 lib.libusb_close.argtypes = [ctypes.c_void_p]
-lib.libusb_get_configuration.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
-lib.libusb_get_configuration.restype = ctypes.c_int
 lib.libusb_set_configuration.argtypes = [ctypes.c_void_p, ctypes.c_int]
 lib.libusb_set_configuration.restype = ctypes.c_int
 ctx = ctypes.c_void_p()
@@ -55,44 +69,53 @@ for i in range(max(0, cnt)):
     if lib.libusb_get_device_descriptor(devs[i], ctypes.byref(desc)) == 0 and desc.idVendor == vid:
         h = ctypes.c_void_p()
         if lib.libusb_open(devs[i], ctypes.byref(h)) == 0:
-            # Always force cfg=1 even if macOS reports cfg=1 with missing IOUSBHostInterface nodes
             lib.libusb_set_configuration(h, 1)
-            time.sleep(0.25)
+            time.sleep(0.30)
             lib.libusb_close(h)
 if cnt >= 0:
     lib.libusb_free_device_list(devs, 1)
 lib.libusb_exit(ctx)
 PY
-
-QMP_SOCK="${QMP_SOCK:-${DIR}/qmp.sock}"
-rm -f "${QMP_SOCK}"
+}
 
 USB_ARGS=(-device qemu-xhci,id=xhci)
 if [[ -n "$USB_PRODUCT" ]]; then
   USB_ARGS+=(-device "usb-host,id=xbox0,bus=xhci.0,vendorid=${USB_VENDOR},productid=${USB_PRODUCT},guest-reset=false")
 else
-  # Claims any plugged Microsoft Xbox USB device (wired 1697 or wireless adapter);
-  # id=xbox0 allows audio-router.py to cleanly detach/re-attach via QMP on USB hotplug.
   USB_ARGS+=(-device "usb-host,id=xbox0,bus=xhci.0,vendorid=${USB_VENDOR},guest-reset=false")
 fi
 
-SEED_ARGS=()
-if [[ -f "${DIR}/seed.iso" && ! -f "${DIR}/.cloud-init-done" ]]; then
-  SEED_ARGS=(-drive "if=virtio,format=raw,media=cdrom,readonly=on,file=${DIR}/seed.iso")
-fi
+while true; do
+  preconfig_xbox_usb
+  rm -f "${QMP_SOCK}"
 
-exec qemu-system-aarch64 \
-  -name xbox-relay \
-  -machine virt,accel=hvf,highmem=on \
-  -cpu host \
-  -smp "${VM_CPUS}" \
-  -m "${VM_RAM}" \
-  -nographic \
-  -drive "if=pflash,format=raw,readonly=on,file=${QEMU_SHARE}/edk2-aarch64-code.fd" \
-  -drive "if=pflash,format=raw,file=${DIR}/efi-vars.fd" \
-  -drive "if=virtio,format=qcow2,file=${DIR}/vm-disk.qcow2" \
-  "${SEED_ARGS[@]+"${SEED_ARGS[@]}"}" \
-  -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
-  -device virtio-net-pci,netdev=net0 \
-  -qmp "unix:${QMP_SOCK},server=on,wait=off" \
-  "${USB_ARGS[@]}"
+  SEED_ARGS=()
+  if [[ -f "${DIR}/seed.iso" && ! -f "${DIR}/.cloud-init-done" ]]; then
+    SEED_ARGS=(-drive "if=virtio,format=raw,media=cdrom,readonly=on,file=${DIR}/seed.iso")
+  fi
+
+  qemu-system-aarch64 \
+    -name xbox-relay \
+    -machine virt,accel=hvf,highmem=on \
+    -cpu host \
+    -smp "${VM_CPUS}" \
+    -m "${VM_RAM}" \
+    -nographic \
+    -drive "if=pflash,format=raw,readonly=on,file=${QEMU_SHARE}/edk2-aarch64-code.fd" \
+    -drive "if=pflash,format=raw,file=${DIR}/efi-vars.fd" \
+    -drive "if=virtio,format=qcow2,file=${DIR}/vm-disk.qcow2" \
+    "${SEED_ARGS[@]+"${SEED_ARGS[@]}"}" \
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
+    -device virtio-net-pci,netdev=net0 \
+    -qmp "unix:${QMP_SOCK},server=on,wait=off" \
+    "${USB_ARGS[@]}" &
+  QEMU_PID=$!
+  wait "${QEMU_PID}" || true
+  QEMU_PID=""
+
+  if [[ "${STOPPING}" == "1" || "${VM_AUTO_RESTART}" != "1" ]]; then
+    break
+  fi
+  echo "[start-vm] QEMU exited cleanly (e.g. USB hotplug recycle) — rebooting fresh libusb context in 1s..."
+  sleep 1
+done

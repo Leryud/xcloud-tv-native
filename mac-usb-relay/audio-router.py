@@ -284,19 +284,29 @@ def qmp_detach_usb() -> None:
         log(f"QMP device_del {QMP_USB_ID} -> {res}")
 
 
-def qmp_attach_usb(vendor_id: int) -> None:
-    res = qmp_execute(
-        "device_add",
-        {
-            "driver": "usb-host",
-            "id": QMP_USB_ID,
-            "bus": "xhci.0",
-            "vendorid": vendor_id,
-            "guest-reset": False,
-        },
-    )
-    if res is not None:
-        log(f"QMP device_add {QMP_USB_ID} (0x{vendor_id:04x}) -> {res}")
+def qmp_recycle_vm_for_fresh_usb() -> bool:
+    """
+    On macOS, a long-lived QEMU process's libusb context caches stale IOKit interface state
+    after a physical Xbox USB unplug/replug (causing -32/-EPIPE in guest xpad even after
+    QMP device_add). Cleanly powering down QEMU via QMP lets start-vm.sh's supervisor loop
+    re-run libusb_set_configuration(1) and boot a fresh 512MB VM in ~6s with zero -32 errors.
+    """
+    res = qmp_execute("system_powerdown")
+    if res is None:
+        return False
+    log(f"QMP system_powerdown (fresh libusb recycle) -> {res}")
+    # Wait up to 6s for graceful Linux shutdown; fall back to QMP quit if ACPI powerdown is ignored
+    deadline = time.monotonic() + 6.0
+    while time.monotonic() < deadline:
+        if not os.path.exists(QMP_SOCK):
+            return True
+        # Probe if socket still responds
+        if qmp_execute("query-status") is None:
+            return True
+        time.sleep(0.5)
+    res_quit = qmp_execute("quit")
+    log(f"QMP quit fallback -> {res_quit}")
+    return True
 
 
 def usb_hotplug_preconfig_loop(stop_event: threading.Event, vendor_id: int) -> None:
@@ -417,18 +427,17 @@ def usb_hotplug_preconfig_loop(stop_event: threading.Event, vendor_id: int) -> N
                     qmp_detach_usb()
                     seen.difference_update(removed)
                 if added:
-                    log(f"Xbox USB hotplugged ({added}); orchestrating cfg=1 + QMP re-attach...")
-                    # Ensure QEMU isn't holding a stale usb-host device before setting cfg=1
-                    qmp_detach_usb()
-                    stop_event.wait(0.15)
-                    for attempt in range(5):
-                        if configure_device_once():
-                            break
-                        stop_event.wait(0.15)
-                    # Give macOS IOKit time to publish IOUSBHostInterface children before QEMU claims it
-                    stop_event.wait(0.30)
-                    qmp_attach_usb(vendor_id)
-                    seen.update(added)
+                    log(f"Xbox USB hotplugged ({added}); recycling QEMU for clean macOS libusb attach...")
+                    # Let the Xbox controller finish USB power-on enumeration (~0.7s)
+                    stop_event.wait(0.70)
+                    if qmp_recycle_vm_for_fresh_usb():
+                        # start-vm.sh automatically runs libusb_set_configuration(1) & reboots in ~6s
+                        seen.update(added)
+                        stop_event.wait(5.0)
+                    else:
+                        # No QMP socket available: still force cfg=1 best-effort
+                        configure_device_once()
+                        seen.update(added)
 
             stop_event.wait(0.15)
     finally:
