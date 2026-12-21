@@ -111,3 +111,7 @@ Standing on the shoulders of great open-source reverse-engineering and tooling w
 - [Geocld/XStreaming](https://github.com/Geocld/XStreaming) for Android/Amlogic `MediaCodec` low-latency decoder research
 - [Genymobile/scrcpy](https://github.com/Genymobile/scrcpy) for headless UHID gamepad and raw PCM audio forwarding
 - [dlundqvist/xone](https://github.com/dlundqvist/xone) for maintained modern Linux Xbox Wireless Adapter drivers
+
+## License
+
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`, from [the-shop/mitnc](https://github.com/the-shop/mitnc)).
