@@ -106,7 +106,7 @@ class StreamActivity : AppCompatActivity() {
         localCoopEnabled = intent.getBooleanExtra(EXTRA_LOCAL_COOP, false)
 
         inputHandler = GamepadInputHandler(
-            stickDeadzone = 0.06f,
+            stickDeadzone = 0.02f,
             localCoopEnabled = localCoopEnabled,
         ) {
             runOnUiThread { if (!exiting) toggleMenuOverlay() }

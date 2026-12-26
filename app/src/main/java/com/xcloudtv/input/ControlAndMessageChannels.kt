@@ -32,7 +32,7 @@ class ControlAndMessageChannels(
     private val width: Int,
     private val height: Int,
     private val inputHandler: GamepadInputHandler,
-    private val analogMinIntervalMs: Long = 8L, // max 125 Hz analog sends, 0ms delay on buttons
+    private val analogMinIntervalMs: Long = 4L, // max 250 Hz analog sends, 0ms delay on buttons
 ) {
     companion object {
         private const val TAG = "XCloudChannels"

@@ -2,6 +2,7 @@ package com.xcloudtv.webrtc
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.os.Process
 import android.util.Log
 import com.xcloudtv.api.RemoteIceCandidate
 import com.xcloudtv.api.XCloudApiClient
@@ -135,47 +136,57 @@ class XCloudWebRtcClient(
         this.sessionPath = sessionPath
 
         val pc = withContext(Dispatchers.IO) {
-            ensureInitialized(context)
+            // Boost thread priority while spawning WebRTC's native threads (network_thread,
+            // worker_thread, VideoDecoderQueue) so they inherit realtime NI=-10/-8 priority
+            // instead of Dispatchers.IO's default NI=0, keeping joystick TX & video decode snappy.
+            val prevPrio = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrDefault(0)
+            runCatching { Process.setThreadPriority(-10) }
+                .onFailure { runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) } }
+            try {
+                ensureInitialized(context)
 
-            val audioAttrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_GAME)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                .build()
+                val audioAttrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_GAME)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
 
-            val adm = JavaAudioDeviceModule.builder(context.applicationContext)
-                .setAudioAttributes(audioAttrs)
-                .setUseLowLatency(true)
-                .setUseStereoInput(false)
-                .setUseStereoOutput(true)
-                .createAudioDeviceModule()
-            audioDeviceModule = adm
+                val adm = JavaAudioDeviceModule.builder(context.applicationContext)
+                    .setAudioAttributes(audioAttrs)
+                    .setUseLowLatency(true)
+                    .setUseStereoInput(false)
+                    .setUseStereoOutput(true)
+                    .createAudioDeviceModule()
+                audioDeviceModule = adm
 
-            val baseDecoderFactory = AmlogicLowLatencyVideoDecoderFactory(eglBase?.eglBaseContext)
-            val decoderFactory = if (directSurfaceProvider != null) {
-                DirectSurfaceVideoDecoderFactory(directSurfaceProvider, baseDecoderFactory)
-            } else {
-                baseDecoderFactory
+                val baseDecoderFactory = AmlogicLowLatencyVideoDecoderFactory(eglBase?.eglBaseContext)
+                val decoderFactory = if (directSurfaceProvider != null) {
+                    DirectSurfaceVideoDecoderFactory(directSurfaceProvider, baseDecoderFactory)
+                } else {
+                    baseDecoderFactory
+                }
+                val encoderFactory = DefaultVideoEncoderFactory(eglBase?.eglBaseContext, eglBase != null, false)
+
+                val pcf = PeerConnectionFactory.builder()
+                    .setAudioDeviceModule(adm)
+                    .setVideoDecoderFactory(decoderFactory)
+                    .setVideoEncoderFactory(encoderFactory)
+                    .createPeerConnectionFactory()
+                factory = pcf
+
+                val rtcConfig = PeerConnection.RTCConfiguration(emptyList()).apply {
+                    sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+                    bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+                    rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+                    continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
+                }
+
+                val createdPc = pcf.createPeerConnection(rtcConfig, peerObserver)
+                    ?: throw IllegalStateException("Failed to create PeerConnection")
+                peerConnection = createdPc
+                createdPc
+            } finally {
+                runCatching { Process.setThreadPriority(prevPrio) }
             }
-            val encoderFactory = DefaultVideoEncoderFactory(eglBase?.eglBaseContext, eglBase != null, false)
-
-            val pcf = PeerConnectionFactory.builder()
-                .setAudioDeviceModule(adm)
-                .setVideoDecoderFactory(decoderFactory)
-                .setVideoEncoderFactory(encoderFactory)
-                .createPeerConnectionFactory()
-            factory = pcf
-
-            val rtcConfig = PeerConnection.RTCConfiguration(emptyList()).apply {
-                sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-                bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
-                rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
-                continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
-            }
-
-            val createdPc = pcf.createPeerConnection(rtcConfig, peerObserver)
-                ?: throw IllegalStateException("Failed to create PeerConnection")
-            peerConnection = createdPc
-            createdPc
         }
 
         // Unified Plan: declare receive-only video & audio transceivers before offer
@@ -193,7 +204,7 @@ class XCloudWebRtcClient(
             width = width,
             height = height,
             inputHandler = inputHandler,
-            analogMinIntervalMs = 8L,
+            analogMinIntervalMs = 4L,
         )
         channels = chCoordinator
 
