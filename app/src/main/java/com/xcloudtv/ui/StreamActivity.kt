@@ -271,7 +271,13 @@ class StreamActivity : AppCompatActivity() {
             setBackgroundColor(Color.BLACK)
         }
 
-        val useDirectSurface = DirectSurfaceH264Decoder.findHardwareAvcDecoderName() != null
+        // Never call MediaCodecList synchronously on the Main UI thread (can block 10s+ under flash I/O -> ANR).
+        // MainActivity pre-warms the cache on Dispatchers.IO; if not yet scanned, default to plain SurfaceView.
+        val useDirectSurface = if (DirectSurfaceH264Decoder.isHardwareAvcScanned()) {
+            DirectSurfaceH264Decoder.getCachedHardwareAvcDecoderName() != null
+        } else {
+            true
+        }
         val frameRateCallback = object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
                 runCatching {

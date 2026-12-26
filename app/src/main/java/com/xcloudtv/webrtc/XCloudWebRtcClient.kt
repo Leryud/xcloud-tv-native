@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoEncoderFactory
@@ -132,46 +133,50 @@ class XCloudWebRtcClient(
         this.host = host
         this.gsToken = gsToken
         this.sessionPath = sessionPath
-        ensureInitialized(context)
 
-        val audioAttrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_GAME)
-            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-            .build()
+        val pc = withContext(Dispatchers.IO) {
+            ensureInitialized(context)
 
-        val adm = JavaAudioDeviceModule.builder(context.applicationContext)
-            .setAudioAttributes(audioAttrs)
-            .setUseLowLatency(true)
-            .setUseStereoInput(false)
-            .setUseStereoOutput(true)
-            .createAudioDeviceModule()
-        audioDeviceModule = adm
+            val audioAttrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_GAME)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build()
 
-        val baseDecoderFactory = AmlogicLowLatencyVideoDecoderFactory(eglBase?.eglBaseContext)
-        val decoderFactory = if (directSurfaceProvider != null) {
-            DirectSurfaceVideoDecoderFactory(directSurfaceProvider, baseDecoderFactory)
-        } else {
-            baseDecoderFactory
+            val adm = JavaAudioDeviceModule.builder(context.applicationContext)
+                .setAudioAttributes(audioAttrs)
+                .setUseLowLatency(true)
+                .setUseStereoInput(false)
+                .setUseStereoOutput(true)
+                .createAudioDeviceModule()
+            audioDeviceModule = adm
+
+            val baseDecoderFactory = AmlogicLowLatencyVideoDecoderFactory(eglBase?.eglBaseContext)
+            val decoderFactory = if (directSurfaceProvider != null) {
+                DirectSurfaceVideoDecoderFactory(directSurfaceProvider, baseDecoderFactory)
+            } else {
+                baseDecoderFactory
+            }
+            val encoderFactory = DefaultVideoEncoderFactory(eglBase?.eglBaseContext, eglBase != null, false)
+
+            val pcf = PeerConnectionFactory.builder()
+                .setAudioDeviceModule(adm)
+                .setVideoDecoderFactory(decoderFactory)
+                .setVideoEncoderFactory(encoderFactory)
+                .createPeerConnectionFactory()
+            factory = pcf
+
+            val rtcConfig = PeerConnection.RTCConfiguration(emptyList()).apply {
+                sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+                bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+                rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+                continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
+            }
+
+            val createdPc = pcf.createPeerConnection(rtcConfig, peerObserver)
+                ?: throw IllegalStateException("Failed to create PeerConnection")
+            peerConnection = createdPc
+            createdPc
         }
-        val encoderFactory = DefaultVideoEncoderFactory(eglBase?.eglBaseContext, eglBase != null, false)
-
-        val pcf = PeerConnectionFactory.builder()
-            .setAudioDeviceModule(adm)
-            .setVideoDecoderFactory(decoderFactory)
-            .setVideoEncoderFactory(encoderFactory)
-            .createPeerConnectionFactory()
-        factory = pcf
-
-        val rtcConfig = PeerConnection.RTCConfiguration(emptyList()).apply {
-            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-            bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
-            rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
-            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
-        }
-
-        val pc = pcf.createPeerConnection(rtcConfig, peerObserver)
-            ?: throw IllegalStateException("Failed to create PeerConnection")
-        peerConnection = pc
 
         // Unified Plan: declare receive-only video & audio transceivers before offer
         pc.addTransceiver(

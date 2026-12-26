@@ -28,6 +28,7 @@ import com.xcloudtv.audio.AudioRoute
 import com.xcloudtv.audio.AudioRouteController
 import com.xcloudtv.auth.AuthRepository
 import com.xcloudtv.auth.XCloudSessionAuth
+import com.xcloudtv.webrtc.DirectSurfaceH264Decoder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -117,6 +118,10 @@ class MainActivity : AppCompatActivity() {
         qualityPreset = StreamQualityPreset.fromId(prefs.getString("quality_preset", null))
         localCoopEnabled = prefs.getBoolean("local_coop", false)
         buildUi()
+        scope.launch(Dispatchers.IO) {
+            // Pre-warm MediaCodecList off the Main UI thread so clicking a game never ANRs
+            DirectSurfaceH264Decoder.findHardwareAvcDecoderName()
+        }
         scope.launch {
             audioRouteController.syncSavedRoute()
             refreshRelayBadge()

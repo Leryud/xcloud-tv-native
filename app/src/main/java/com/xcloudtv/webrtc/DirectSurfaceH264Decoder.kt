@@ -193,47 +193,68 @@ class DirectSurfaceH264Decoder(
             totalDirectDecodeMs.set(0L)
         }
 
+        private val scanLock = Any()
+
+        @Volatile
+        private var hwAvcScanned: Boolean = false
+
+        @Volatile
+        private var cachedHwAvcDecoderName: String? = null
+
+        fun isHardwareAvcScanned(): Boolean = hwAvcScanned
+
+        fun getCachedHardwareAvcDecoderName(): String? = cachedHwAvcDecoderName
+
         /**
-         * Finds the best hardware AVC decoder on this device, preferring low-latency codecs
-         * (such as c2.amlogic.avc.decoder). Returns null if only software AVC decoders exist.
+         * Finds and caches the best hardware AVC decoder on this device, preferring low-latency
+         * codecs (such as c2.amlogic.avc.decoder). Cached per-process because MediaCodecList
+         * Binder IPC can block for several seconds on low-end TV sticks under flash I/O load.
          */
         fun findHardwareAvcDecoderName(): String? {
-            return runCatching {
-                val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-                var bestName: String? = null
-                var bestScore = Int.MIN_VALUE
+            if (hwAvcScanned) return cachedHwAvcDecoderName
+            synchronized(scanLock) {
+                if (hwAvcScanned) return cachedHwAvcDecoderName
+                val found = runCatching {
+                    val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+                    var bestName: String? = null
+                    var bestScore = Int.MIN_VALUE
 
-                for (info in list.codecInfos) {
-                    if (info.isEncoder) continue
-                    if (!info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }) {
-                        continue
-                    }
-                    if (isSoftwareCodec(info)) continue
+                    for (info in list.codecInfos) {
+                        if (info.isEncoder) continue
+                        if (!info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }) {
+                            continue
+                        }
+                        if (isSoftwareCodec(info)) continue
 
-                    val caps = runCatching {
-                        info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                    }.getOrNull() ?: continue
+                        val caps = runCatching {
+                            info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                        }.getOrNull() ?: continue
 
-                    var score = 10
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                        caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
-                    ) {
-                        score += 100
-                    }
-                    if (caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_AdaptivePlayback)) {
-                        score += 20
-                    }
-                    val lower = info.name.lowercase(Locale.US)
-                    if (lower.startsWith("c2.")) score += 15
-                    if (lower.contains(".secure")) score -= 1000 // never pick DRM secure decoder for WebRTC
+                        var score = 10
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                            caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+                        ) {
+                            score += 100
+                        }
+                        if (caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_AdaptivePlayback)) {
+                            score += 20
+                        }
+                        val lower = info.name.lowercase(Locale.US)
+                        if (lower.startsWith("c2.")) score += 15
+                        if (lower.contains(".secure")) score -= 1000 // never pick DRM secure decoder for WebRTC
 
-                    if (score > bestScore && score > 0) {
-                        bestScore = score
-                        bestName = info.name
+                        if (score > bestScore && score > 0) {
+                            bestScore = score
+                            bestName = info.name
+                        }
                     }
-                }
-                bestName
-            }.getOrNull()
+                    bestName
+                }.getOrNull()
+                cachedHwAvcDecoderName = found
+                hwAvcScanned = true
+                Log.i(TAG, "Cached hardware AVC decoder: ${found ?: "none"}")
+                return found
+            }
         }
 
         private fun isSoftwareCodec(info: MediaCodecInfo): Boolean {
