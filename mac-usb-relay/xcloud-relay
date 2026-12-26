@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Single CLI to control, monitor, and install the xcloud-tv-native Mac companion daemon.
+# Usage:
+#   xcloud-relay status              # Live status of launchd daemon, TV stick, USB, VM, P2, Audio
+#   xcloud-relay fix-usb             # Recycle Xbox USB + QEMU (~6s) for a fresh libusb context
+#   xcloud-relay audio mac|projector # Switch TV audio output live
+#   xcloud-relay probe               # Live WebRTC DT / FPS / CPU telemetry from TV stick
+#   xcloud-relay logs [n]            # Show last N lines of supervisor logs
+#   xcloud-relay restart|start|stop  # Control the macOS LaunchAgent service
+#   xcloud-relay install-service     # Install & enable ~/Library/LaunchAgents/com.xcloudtv.relay.plist
+#   xcloud-relay uninstall-service   # Unload & remove the LaunchAgent
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+RELAY_DIR="${RELAY_DIR:-${SCRIPT_DIR}}"
+SUPERVISOR_PY="${SUPERVISOR_PY:-${SCRIPT_DIR}/relay-supervisor.py}"
+PROBE_SH="${PROBE_SH:-${SCRIPT_DIR}/probe-metrics.sh}"
+CONTROL_PORT="${AUDIO_CONTROL_PORT:-27192}"
+LABEL="com.xcloudtv.relay"
+PLIST="${HOME}/Library/LaunchAgents/${LABEL}.plist"
+LOG_DIR="${RELAY_DIR}/logs"
+LOG_FILE="${LOG_DIR}/relay-supervisor.log"
+UID_NUM="$(id -u)"
+
+send_cmd() {
+  python3 - "$CONTROL_PORT" "$1" <<'PY'
+import socket, sys
+port, cmd = int(sys.argv[1]), sys.argv[2]
+try:
+    with socket.create_connection(("127.0.0.1", port), timeout=2.0) as s:
+        s.settimeout(3.0)
+        s.sendall((cmd + "\n").encode("utf-8"))
+        data = s.recv(4096).decode("utf-8", errors="ignore").strip()
+        print(data)
+except OSError:
+    sys.exit(1)
+PY
+}
+
+cmd_status() {
+  local raw
+  if ! raw="$(send_cmd STATUS_JSON)"; then
+    echo "xcloud-relay daemon: OFFLINE (127.0.0.1:${CONTROL_PORT} not listening)"
+    if [[ -f "${PLIST}" ]]; then
+      echo "LaunchAgent installed: ${PLIST} (run: xcloud-relay start)"
+    else
+      echo "LaunchAgent not installed (run: TV_ADDR=<tv-ip>:5555 xcloud-relay install-service)"
+    fi
+    return 1
+  fi
+  python3 - "$raw" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+def badge(ok, yes="ON", no="OFF"):
+    return f"● {yes}" if ok else f"○ {no}"
+
+usb_desc = "none" if not s["usbPresent"] else ", ".join(s["usbProducts"])
+health = "verified clean (0 -32)" if s["usbHealthy"] else ("booting/checking" if s["vmRunning"] else "idle")
+vm_desc = f"running ({s['vmUptimeSec']}s)" if s["vmRunning"] else "sleeping (0% CPU)"
+audio_desc = f"{s['route'].upper()} ({'streaming' if s['audioStreaming'] else 'muted/HDMI'})"
+
+print(f"xCloud Relay Supervisor (pid {s['pid']})")
+print(f"  TV Stick     : {badge(s['tvOnline'], 'ONLINE', 'OFFLINE')}  ({s['tvAddr']})")
+print(f"  ADB Reverse  : {badge(s['adbReverse'], 'ACTIVE', 'INACTIVE')}  (tcp:27192)")
+print(f"  Xbox USB P1  : {badge(s['usbPresent'], 'PLUGGED', 'UNPLUGGED')}  ({usb_desc} — {health})")
+print(f"  QEMU VM      : {badge(s['vmRunning'], 'RUNNING', 'ASLEEP')}  ({vm_desc})")
+print(f"  Ekipad/BT P2 : {badge(s['p2RelayRunning'], 'ACTIVE', 'IDLE')}  (macOS HID -> UHID)")
+print(f"  Audio Output : {audio_desc}")
+print(f"  Last Event   : {s['lastEvent']}")
+PY
+}
+
+cmd_install_service() {
+  local tv="${TV_ADDR:?Set TV_ADDR=<android-tv-ip>:5555 before running install-service}"
+  local py_bin
+  py_bin="$(command -v python3)"
+  mkdir -p "${HOME}/Library/LaunchAgents" "${LOG_DIR}"
+
+  cat > "${PLIST}" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${py_bin}</string>
+    <string>${SUPERVISOR_PY}</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>TV_ADDR</key>
+    <string>${tv}</string>
+    <key>RELAY_DIR</key>
+    <string>${RELAY_DIR}</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>${RELAY_DIR}</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>StandardOutPath</key>
+  <string>${LOG_FILE}</string>
+  <key>StandardErrorPath</key>
+  <string>${LOG_FILE}</string>
+</dict>
+</plist>
+EOF
+
+  launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
+  launchctl bootstrap "gui/${UID_NUM}" "${PLIST}"
+  launchctl kickstart -k "gui/${UID_NUM}/${LABEL}"
+  echo "Installed & started LaunchAgent: ${PLIST}"
+  echo "Logs: ${LOG_FILE}"
+}
+
+cmd_uninstall_service() {
+  launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
+  rm -f "${PLIST}"
+  echo "Unloaded & removed ${PLIST}"
+}
+
+case "${1:-status}" in
+  status)
+    cmd_status
+    ;;
+  fix-usb|recycle)
+    send_cmd RECYCLE_USB
+    ;;
+  audio)
+    target="${2:?Usage: xcloud-relay audio mac|projector}"
+    send_cmd "SET ${target}"
+    ;;
+  start-vm)
+    send_cmd START_VM
+    ;;
+  stop-vm)
+    send_cmd STOP_VM
+    ;;
+  probe)
+    TV_ADDR="${TV_ADDR:-}" exec "${PROBE_SH}"
+    ;;
+  logs)
+    lines="${2:-40}"
+    if [[ -f "${LOG_FILE}" ]]; then
+      tail -n "${lines}" "${LOG_FILE}"
+    else
+      echo "No log file yet at ${LOG_FILE}"
+    fi
+    ;;
+  install-service)
+    cmd_install_service
+    ;;
+  uninstall-service)
+    cmd_uninstall_service
+    ;;
+  start)
+    launchctl bootstrap "gui/${UID_NUM}" "${PLIST}" 2>/dev/null || true
+    launchctl kickstart "gui/${UID_NUM}/${LABEL}"
+    echo "Started ${LABEL}"
+    ;;
+  stop)
+    launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
+    echo "Stopped ${LABEL}"
+    ;;
+  restart)
+    launchctl kickstart -k "gui/${UID_NUM}/${LABEL}"
+    echo "Restarted ${LABEL}"
+    ;;
+  *)
+    echo "Usage: xcloud-relay {status|fix-usb|audio mac|projector|probe|logs|start|stop|restart|install-service|uninstall-service}"
+    exit 2
+    ;;
+esac

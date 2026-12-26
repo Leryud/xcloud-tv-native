@@ -455,6 +455,22 @@ class StreamActivity : AppCompatActivity() {
             }
         }
         menuOverlay.addView(coopToggleBtn)
+        menuOverlay.addView(makeMenuButton("Reconnect Xbox Controller (~6s)") {
+            scope.launch {
+                menuStatsView.text = "Signaling Mac relay to recycle Xbox USB..."
+                val (ok, msg) = audioRouteController.recycleUsbController()
+                menuStatsView.text = msg
+                if (ok) {
+                    delay(7500L)
+                    val st = audioRouteController.queryRelayStatus()
+                    menuStatsView.text = if (st.usbHealthy) {
+                        "Xbox Controller Ready! Press Back to resume"
+                    } else {
+                        st.shortBadge()
+                    }
+                }
+            }
+        })
         menuOverlay.addView(makeMenuButton("Request Keyframe") {
             webrtcClient?.requestKeyframe()
             toggleMenuOverlay()

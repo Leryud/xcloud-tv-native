@@ -105,7 +105,7 @@ while true; do
     -drive "if=pflash,format=raw,file=${DIR}/efi-vars.fd" \
     -drive "if=virtio,format=qcow2,file=${DIR}/vm-disk.qcow2" \
     "${SEED_ARGS[@]+"${SEED_ARGS[@]}"}" \
-    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22,hostfwd=tcp:127.0.0.1:27190-:27190" \
     -device virtio-net-pci,netdev=net0 \
     -qmp "unix:${QMP_SOCK},server=on,wait=off" \
     "${USB_ARGS[@]}" &

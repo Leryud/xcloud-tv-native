@@ -81,6 +81,7 @@ class MainActivity : AppCompatActivity() {
     private var qualityPreset: StreamQualityPreset = StreamQualityPreset.P1080_FAST
     private var localCoopEnabled: Boolean = false
     private var audioRoute: AudioRoute = AudioRoute.PROJECTOR
+    private var relayBadge: String = ""
     private var authJob: Job? = null
 
     private lateinit var rootLayout: LinearLayout
@@ -116,7 +117,10 @@ class MainActivity : AppCompatActivity() {
         qualityPreset = StreamQualityPreset.fromId(prefs.getString("quality_preset", null))
         localCoopEnabled = prefs.getBoolean("local_coop", false)
         buildUi()
-        scope.launch { audioRouteController.syncSavedRoute() }
+        scope.launch {
+            audioRouteController.syncSavedRoute()
+            refreshRelayBadge()
+        }
         startAuthFlow()
     }
 
@@ -133,6 +137,17 @@ class MainActivity : AppCompatActivity() {
             if (::coopToggleBtn.isInitialized) {
                 coopToggleBtn.text = if (localCoopEnabled) "Co-op 2P" else "1P"
             }
+        }
+        scope.launch { refreshRelayBadge() }
+    }
+
+    private suspend fun refreshRelayBadge() {
+        val status = audioRouteController.queryRelayStatus()
+        relayBadge = if (status.reachable) " • ${status.shortBadge()}" else ""
+        if (allTitles.isNotEmpty()) {
+            val regionTag = sessionAuth?.host?.substringBefore('.').orEmpty()
+            val shown = titleAdapter.itemCount
+            headerStatus.text = "  •  $shown/${allTitles.size} titles • ♥ ${favoriteIds.size} ($regionTag)$relayBadge"
         }
     }
 
@@ -415,7 +430,7 @@ class MainActivity : AppCompatActivity() {
         )
         titleAdapter.submit(filtered, favoriteIds)
         val regionTag = sessionAuth?.host?.substringBefore('.').orEmpty()
-        headerStatus.text = "  •  ${filtered.size}/${allTitles.size} titles • ♥ ${favoriteIds.size} ($regionTag)"
+        headerStatus.text = "  •  ${filtered.size}/${allTitles.size} titles • ♥ ${favoriteIds.size} ($regionTag)$relayBadge"
         if (keepFocus || (recyclerView.focusedChild == null && !searchInput.hasFocus())) {
             recyclerView.post {
                 recyclerView.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()

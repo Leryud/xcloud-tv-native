@@ -29,4 +29,20 @@ class AudioRouteProtocolTest {
         val err = AudioRouteProtocol.parseReply(AudioRoute.MAC, "ERR invalid_route")
         assertFalse(err.macRelayReachable)
     }
+
+    @Test
+    fun parsesSupervisorStatusJsonSafely() {
+        val raw = """{"route":"mac","tvOnline":true,"vmRunning":true,"usbPresent":true,"usbHealthy":true,"p2RelayRunning":true}"""
+        val st = AudioRouteProtocol.parseStatusJson(raw)
+        assertTrue(st.reachable)
+        assertEquals(AudioRoute.MAC, st.route)
+        assertTrue(st.vmRunning)
+        assertTrue(st.usbPresent)
+        assertTrue(st.usbHealthy)
+        assertEquals("Mac: Ready", st.shortBadge())
+
+        val offline = AudioRouteProtocol.parseStatusJson(null)
+        assertFalse(offline.reachable)
+        assertEquals("Mac: Offline", offline.shortBadge())
+    }
 }

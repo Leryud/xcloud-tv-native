@@ -26,5 +26,7 @@ mac-usb-relay/adbkey*
 mac-usb-relay/.cloud-init-done
 mac-usb-relay/.audio-route
 mac-usb-relay/qmp.sock
+mac-usb-relay/relay-supervisor.lock
+mac-usb-relay/logs/
 mac-usb-relay/seed/user-data
 mac-usb-relay/seed/meta-data

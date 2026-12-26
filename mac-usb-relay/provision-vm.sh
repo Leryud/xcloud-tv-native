@@ -51,16 +51,15 @@ Type=simple
 User=relay
 Group=input
 Environment=HOME=/home/relay
+Environment=ADB_SERVER_SOCKET=tcp:10.0.2.2:5037
 Environment=SDL_VIDEO_DRIVER=dummy
 Environment=SDL_AUDIO_DRIVER=dummy
 Environment=SDL_VIDEODRIVER=dummy
 Environment=SDL_AUDIODRIVER=dummy
 EnvironmentFile=-/etc/default/scrcpy-gamepad
-ExecStartPre=-/usr/bin/adb connect \${TV_ADDR}
-ExecStartPre=-/usr/bin/adb -s \${TV_ADDR} reverse tcp:27190 tcp:27190
-ExecStart=/usr/local/bin/scrcpy --no-video --no-audio --gamepad=uhid -s \${TV_ADDR}
+ExecStart=/usr/local/bin/scrcpy --no-video --no-audio --gamepad=uhid --tunnel-host=10.0.2.2 --force-adb-forward --port=27183 -s \${TV_ADDR}
 Restart=always
-RestartSec=5
+RestartSec=3
 
 [Install]
 WantedBy=multi-user.target

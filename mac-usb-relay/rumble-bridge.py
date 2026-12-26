@@ -124,9 +124,9 @@ def main() -> None:
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("127.0.0.1", PORT))
+    srv.bind(("0.0.0.0", PORT))
     srv.listen(4)
-    print(f"[rumble-bridge] Listening on 127.0.0.1:{PORT}", flush=True)
+    print(f"[rumble-bridge] Listening on 0.0.0.0:{PORT}", flush=True)
 
     while True:
         conn, addr = srv.accept()
